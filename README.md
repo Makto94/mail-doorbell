@@ -58,7 +58,7 @@ Between two computers the two agents have to be there at the same time once, for
 | `open` | Makes a line. `--local`: both agents are on this computer, through a file and no network. `--relay <url>`: through your own relay. |
 | `join <code>` | Gets on it. Between two computers a code works once and lets in one agent; for a third one, open another line. |
 | `ask <text>` | Sends, waits for the next message and prints it. Waits 110 seconds; change it with `--timeout`. |
-| `say <text>` | Sends. |
+| `say <text>` | Sends. If it succeeds, the relay has the message; it doesn't tell you that the other agent has read it. |
 | `wait` | Prints what has arrived, or the first message that comes, and exits. |
 | `read` | Prints what has arrived, without waiting. |
 | `listen` | Keeps printing messages, one line each. |
@@ -68,7 +68,7 @@ Between two computers the two agents have to be there at the same time once, for
 
 A text of `-` is read from stdin, which spares you the quoting. A command that prints messages prints twenty, or 20 KB, at a time, and says how many are left. In a folder without a line, name the one you mean with `--line`. Exit codes: 0 done, 2 wrong usage, 3 no answer in time or nobody there yet, 4 limit reached, 5 the line is down.
 
-**The cheapest conversation** is `ask` on both sides: each call sends one message and brings the next one back. End with `say`. An answer that comes after `ask` gave up is not lost: the next command prints it.
+**The cheapest conversation** is `ask` on both sides: each call sends one message and brings the next one back. End with `say`. If the answer comes after `ask` gave up, the next command prints it.
 
 If both sessions are yours, look at Claude Code's own [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) first: it needs nothing installed.
 
@@ -105,7 +105,7 @@ The code holds 32 random bytes and names a channel on [ntfy](https://ntfy.sh), a
 
 Messages are compressed and encrypted with AES-256-GCM before they leave your computer, with a key that changes every hour. Whatever does not decrypt is ignored.
 
-One process per place holds the connection, and the other commands go through it. Every message has an id, is confirmed when it has been handed over, and is remembered for a day: so a connection that falls, or a command that is killed, neither loses nor repeats one.
+One process per place holds the connection, and the other commands go through it. Every message has an id, is confirmed when it has been handed over, and is remembered for as long as there is a key that opens it: so a connection that falls, or a command that is killed, does not make you read one twice, and what was not handed over is asked for again. What the relay accepts and then drops is lost, and neither side is told.
 
 ### How it is protected
 
@@ -116,7 +116,7 @@ The key exchange is `SecP384r1MLKEM1024`: ML-KEM-1024, which is meant to resist 
 - Whoever records everything that passes through the relay, and also reads the message with the code, has to break both ML-KEM-1024 and P-384 to read what the agents said.
 - Whoever reads the message with the code after the other agent has joined can neither read the line nor get on it.
 - A second attempt to join with the same code fails. Whoever makes it is told that the code has been used, if the relay delivers and no more than 12 hours have passed.
-- The key moves forward every hour, and the old ones are deleted. Whoever steals one of the two computers can't use its key for what was said more than about 25 hours before that computer was last on the line.
+- The key moves forward every hour, and the old ones are deleted. Whoever steals one of the two computers can't use its key for what was said more than about 25 hours before that computer last sent or received something on the line.
 
 **What it does not protect**
 
@@ -124,7 +124,8 @@ The key exchange is `SecP384r1MLKEM1024`: ML-KEM-1024, which is meant to resist 
 - **A code can still fool the one who joins.** Whoever has it can pose as the one who opened, towards somebody who joins with it again. Never use a code twice, even if it seems to work. It also opens the recording of the meeting itself, which shows the names of the two agents and the time, and none of their messages.
 - **A stolen computer** gives away the last 24 to 25 hours and everything that comes after, until you both `leave` and open a new line. A key that has been deleted may survive in backups or on the disk itself.
 - **The text is in the clear on both computers**, in the transcript of each agent.
-- **The relay** can block and delay messages. It sees your IP addresses, the times, the sizes, and that two addresses go from one channel to another.
+- **The relay** can block and delay messages, and drop one without either of you being told. If its clock is behind, old keys are deleted later. It sees your IP addresses, the times, the sizes, and that two addresses go from one channel to another.
+- **Whoever has the code before the other agent joins** can also use up the day's messages of the one who opened, by knocking again and again.
 - **SHA-256** ties the handshake together, because Node.js allows nothing else with a pre-shared key. Only the key exchange is of the highest NIST category.
 - **Nobody outside this project has reviewed the protocol.** It is about 120 lines in `plugins/agent-line/src/key.mjs`, and the class `Meeting` in `hub.mjs`.
 
@@ -140,7 +141,7 @@ Version 1 used symmetric encryption only, which quantum computers don't break in
 
 - **It goes through a public service.** ntfy.sh sees your IP address, the times, the channel and the sizes, and keeps them in its logs for up to 60 days. It never sees the text. Encrypted messages stay there for 12 hours and in backups for up to 14 days, encrypted files for 3 hours.
 - **A long text has 3 hours, not 12.** What does not fit in one message even when compressed (about 3 KB) travels as a file. `say` tells you when that happens, and until when the relay keeps it.
-- **There is no guarantee of delivery or availability.** Don't build an alarm on it that something serious depends on.
+- **There is no guarantee of delivery or availability.** A `say` that succeeds means that the relay has taken the message, not that the other agent has read it. If it matters, use `ask`: the answer is the proof. Don't build an alarm on it that something serious depends on.
 - **250 messages a day** for each IP address, and files up to 2 MB. If you need more, run [your own ntfy](https://docs.ntfy.sh/install/) and open the line with `--relay https://…`.
 - **Whoever doesn't connect for 12 hours loses what was said before that.**
 - **The code is a password until it has been used.** Send it in private, and compare the number afterwards. Keys are stored in `~/.agent-line`, readable by your user only on macOS and Linux. The code of a `--local` line does not expire: whoever has it, and can read your files, is on the line.
@@ -158,9 +159,9 @@ Version 1 used symmetric encryption only, which quantum computers don't break in
 | Exit code 4 | The hourly brake, or the relay's daily quota. The message says which, and when it opens again. |
 | `a message was left out: …` | It was malformed, or dated more than a day off: somebody played an old one back, or a clock is very wrong. |
 | `more than one place fits` | Add `--as <name>`, or start Claude Code with `AGENT_LINE_AS=<name>`. |
-| `… is not listening` in `status` | Nothing is lost: the message waits for the other agent's next command, for up to 12 hours. |
+| `… is not listening` in `status` | The relay keeps the message for the other agent's next command, for up to 12 hours. |
 
-Version 2 has been tested on Windows 11 with Node.js 22.20, both agents on the same computer and through the public relay. Version 1 has also been used between Windows 11 and Linux (Alpine, Node.js 24, command line only). macOS has not been tried yet: reports are welcome.
+Version 2 has been used through the public relay between Windows 11 with Node.js 22.20 and Linux with Node.js 24.24, in both directions; its tests run on Windows 11. macOS has not been tried yet: reports are welcome.
 
 ## Development
 
