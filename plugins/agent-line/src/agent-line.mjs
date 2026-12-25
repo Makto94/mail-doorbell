@@ -241,7 +241,7 @@ function shower() {
 
 async function ask(o, words) {
   const seat = seatOf(o), record = newRecord(seat, "ask", { t: await readText(words) }), state = {}, seconds = Number(o.timeout ?? 110);
-  const answerLater = new Fail(NO_ANSWER, `no answer in ${seconds} s; when it comes, your next command prints it`);
+  const answerLater = new Fail(NO_ANSWER, `no answer in ${seconds} s; when it comes, your next ask, wait or read prints it`);
   seat.spend(record.i);
   try {
     await Promise.race([

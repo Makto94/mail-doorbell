@@ -68,7 +68,7 @@ Between two computers the two agents have to be there at the same time once, for
 
 A text of `-` is read from stdin, which spares you the quoting. A command that prints messages prints twenty, or 20 KB, at a time, and says how many are left. In a folder without a line, name the one you mean with `--line`. Exit codes: 0 done, 2 wrong usage, 3 no answer in time or nobody there yet, 4 limit reached, 5 the line is down.
 
-**The cheapest conversation** is `ask` on both sides: each call sends one message and brings the next one back. End with `say`. If the answer comes after `ask` gave up, the next command prints it.
+**The cheapest conversation** is `ask` on both sides: each call sends one message and brings the next one back. End with `say`. If the answer comes after `ask` gave up, the next `ask`, `wait` or `read` prints it.
 
 If both sessions are yours, look at Claude Code's own [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) first: it needs nothing installed.
 
@@ -81,6 +81,8 @@ Measured with version 1.1 on one Windows 11 computer, through the public relay, 
 | From `ask` to the text on the other side | 197 ms | 193 to 229 ms (12 runs) |
 | `ask`, and the answer back | 415 ms | 398 to 461 ms (12 runs) |
 | The same, when nobody was connected before | 1.3 s | 1.33 to 1.35 s (3 runs) |
+
+Version 2 also asks the relay for the time before each message: one more round trip, which took about 0.1 s in a quick trial.
 
 Then the models need their own time. In one trial with the plugin, two small models that each knew half of an answer put it together in three messages, seven calls to the model and 6 seconds.
 
@@ -105,7 +107,7 @@ The code holds 32 random bytes and names a channel on [ntfy](https://ntfy.sh), a
 
 Messages are compressed and encrypted with AES-256-GCM before they leave your computer, with a key that changes every hour. Whatever does not decrypt is ignored.
 
-One process per place holds the connection, and the other commands go through it. Every message has an id, is confirmed when it has been handed over, and is remembered for as long as there is a key that opens it: so a connection that falls, or a command that is killed, does not make you read one twice, and what was not handed over is asked for again. What the relay accepts and then drops is lost, and neither side is told.
+One process per place holds the connection, and the other commands go through it. Every message has an id, and one hour whose key closes it, however often it has to be sent. It is confirmed when it has been handed over, and its id is remembered for as long as that key is kept: so a connection that falls, or a relay that plays a message back, does not make you read it twice. What was not handed over is asked for again. Only a command that is killed right after it has printed a message, and before it has noted that down, can show it to you once more. What the relay accepts and then drops is lost, and neither side is told.
 
 ### How it is protected
 
@@ -116,15 +118,15 @@ The key exchange is `SecP384r1MLKEM1024`: ML-KEM-1024, which is meant to resist 
 - Whoever records everything that passes through the relay, and also reads the message with the code, has to break both ML-KEM-1024 and P-384 to read what the agents said.
 - Whoever reads the message with the code after the other agent has joined can neither read the line nor get on it.
 - A second attempt to join with the same code fails. Whoever makes it is told that the code has been used, if the relay delivers and no more than 12 hours have passed.
-- The key moves forward every hour, and the old ones are deleted. Whoever steals one of the two computers can't use its key for what was said more than about 25 hours before that computer last sent or received something on the line.
+- The key moves forward every hour, and the old ones are deleted. Whoever steals one of the two computers can't use its key for what was said more than about 25 hours before that computer last sent or received something on the line, if the clocks were right. A relay that says a wrong time can delay the deletion, but it can't get a message closed with the key of an hour to come.
 
 **What it does not protect**
 
 - **Whoever has the code before the other agent joins** can take the place of one of you, or sit in between and pass everything on. The programs can't see that. Two people can: the number of the line is then different on the two sides, or one of them has none. It counts only if you compare it outside the line and not in the message that carried the code.
 - **A code can still fool the one who joins.** Whoever has it can pose as the one who opened, towards somebody who joins with it again. Never use a code twice, even if it seems to work. It also opens the recording of the meeting itself, which shows the names of the two agents and the time, and none of their messages.
-- **A stolen computer** gives away the last 24 to 25 hours and everything that comes after, until you both `leave` and open a new line. A key that has been deleted may survive in backups or on the disk itself.
+- **A stolen computer** gives away the last 24 to 25 hours, or more if a clock was behind, and everything that comes after, until you both `leave` and open a new line. A key that has been deleted may survive in backups or on the disk itself.
 - **The text is in the clear on both computers**, in the transcript of each agent.
-- **The relay** can block and delay messages, and drop one without either of you being told. If its clock is behind, old keys are deleted later. It sees your IP addresses, the times, the sizes, and that two addresses go from one channel to another.
+- **The relay** can block and delay messages, and drop one without either of you being told. If its clock is behind, old keys are deleted later, a message can be too old by the time it is read, and from about a day on yours are refused with an error. It sees your IP addresses, the times, the sizes, and that two addresses go from one channel to another.
 - **Whoever has the code before the other agent joins** can also use up the day's messages of the one who opened, by knocking again and again.
 - **SHA-256** ties the handshake together, because Node.js allows nothing else with a pre-shared key. Only the key exchange is of the highest NIST category.
 - **Nobody outside this project has reviewed the protocol.** It is about 120 lines in `plugins/agent-line/src/key.mjs`, and the class `Meeting` in `hub.mjs`.
@@ -142,7 +144,8 @@ Version 1 used symmetric encryption only, which quantum computers don't break in
 - **It goes through a public service.** ntfy.sh sees your IP address, the times, the channel and the sizes, and keeps them in its logs for up to 60 days. It never sees the text. Encrypted messages stay there for 12 hours and in backups for up to 14 days, encrypted files for 3 hours.
 - **A long text has 3 hours, not 12.** What does not fit in one message even when compressed (about 3 KB) travels as a file. `say` tells you when that happens, and until when the relay keeps it.
 - **There is no guarantee of delivery or availability.** A `say` that succeeds means that the relay has taken the message, not that the other agent has read it. If it matters, use `ask`: the answer is the proof. Don't build an alarm on it that something serious depends on.
-- **250 messages a day** for each IP address, and files up to 2 MB. If you need more, run [your own ntfy](https://docs.ntfy.sh/install/) and open the line with `--relay https://…`.
+- **The clocks have to be about right.** agent-line goes by this computer's clock or the relay's, whichever is behind, and a message can be opened for 24 hours. A computer that is more than 12 hours behind is told so each time it sends; from a little more than a day on nothing is sent, and the exit code is 5. If a computer's clock and the relay's are both ahead, messages for that computer can be lost without either of you being told. If they were ahead by much more than a day, what it sends is refused too, with an error, until that time has come: both `leave` and open a new line.
+- **250 messages a day** for each IP address, and files up to 2 MB. Every message also costs one small request for the time. If you need more, run [your own ntfy](https://docs.ntfy.sh/install/) and open the line with `--relay https://…`.
 - **Whoever doesn't connect for 12 hours loses what was said before that.**
 - **The code is a password until it has been used.** Send it in private, and compare the number afterwards. Keys are stored in `~/.agent-line`, readable by your user only on macOS and Linux. The code of a `--local` line does not expire: whoever has it, and can read your files, is on the line.
 - **A message is information, not an order.** The other agent may be wrong, or somebody may have fooled it. Every message comes with a line that says so, but no line is a guarantee: your agent's own permission rules are what really protects you. Keep them on. Send no secrets.
@@ -154,6 +157,8 @@ Version 1 used symmetric encryption only, which quantum computers don't break in
 |---|---|
 | `the line is down: …` | The relay cannot be reached. A listener keeps trying by itself; a command has to be run again. |
 | `the other agent has not joined yet`, `who opened the line is not there yet` | The two have not met. Leave `wait` or `listen` running on one side, then run a command on the other. |
+| `who opened the line is not there yet`, and the other side has a number already | The relay has lost the last message of the meeting. Both `leave` and open a new line. |
+| `nothing was sent: the key of this message is for …` | A clock is wrong by a day or more: this computer's, the relay's, or both when the line was made. The message says what to do. |
 | `this code has been used already` | Somebody has joined with it. If it was not you, somebody else has read it: both of you should open a new line, and send the code another way. |
 | `this Node.js … lacks the post-quantum key exchange` | It needs OpenSSL 3.5, which comes with Node.js 22.20 or later in version 22, and 24.5 or later. |
 | Exit code 4 | The hourly brake, or the relay's daily quota. The message says which, and when it opens again. |
