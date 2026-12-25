@@ -7,7 +7,7 @@ import { LOCALLY, newCode, readCode, relayOf } from "./code.mjs";
 import { checkNode, dial, downFail, forgetKeys, Hub, newRecord, sayAll, sendWelcome, valid, wait, wireOf } from "./hub.mjs";
 import { checkName, DOWN, Fail, findSeat, home, HOUR, newId, NO_ANSWER, Seat, seats, USAGE } from "./seat.mjs";
 import { clean, HEAD, LONG, render, size } from "./text.mjs";
-import { byLine, openWire } from "./wire.mjs";
+import { behind, byLine, openWire } from "./wire.mjs";
 
 const HELP = `agent-line: a direct line between two agents, on two computers or in two shells of one
 
@@ -108,7 +108,7 @@ async function tell(seat, record, body, failed) {
   const wire = wireOf(seat), link = !wire.local && !body && await dial(seat);
   if (link) {
     const sent = await new Promise((done, fail) => {
-      link.on = (m) => { if (m.sent) done(m); if (m.trying) failed(new Fail(...m.trying)); if (m.fail) fail(new Fail(...m.fail)); };
+      link.on = (m) => { if (m.hour) record.h = m.hour; m.sent ? done(m) : m.fail ? fail(new Fail(...m.fail)) : m.trying && failed(new Fail(...m.trying)); };
       link.socket.on("close", () => done(null));
       link.post({ send: record });
     });
@@ -123,8 +123,12 @@ async function tell(seat, record, body, failed) {
 }
 
 const unsure = (why) => (why ? new Fail(why.code, `not sent: ${why.message}`) : new Fail(DOWN, "no confirmation from the line: the message may not have been sent"));
-/** The relay keeps a message for half a day, but a long text or a file for less. Who sends one has to know. */
-const showExpiry = (expires) => expires && print(`[too long for one message: the relay keeps it only until ${new Date(expires * 1_000).toISOString().slice(11, 16)} UTC]`);
+/** What who sends has to know: the relay keeps a message for half a day, but a long text or a file for less; and a clock far behind makes it old. */
+async function showLimits(seat, expires) {
+  if (expires) await print(`[too long for one message: the relay keeps it only until ${new Date(expires * 1_000).toISOString().slice(11, 16)} UTC]`);
+  const off = seat.met ? behind() : 0, late = Math.round(off), left = late < 24 ? `can open this for about ${24 - late} hours only` : "may not open this";
+  if (off > 12) await print(`[this computer's clock is ${late} hours behind the relay's. If the relay is right, the other agent ${left}: set the clock]`);
+}
 
 async function send(seat, record, body) {
   if (seat.isAlone) throw absent(seat);
@@ -134,7 +138,7 @@ async function send(seat, record, body) {
   try {
     expires = await Promise.race([tell(seat, record, body, (error) => { why = error; }), deadline(seconds, () => unsure(why))]);
   } catch (error) { seat.refund(record.i); throw downFail(error); }
-  await showExpiry(expires);
+  await showLimits(seat, expires);
 }
 
 /**
@@ -161,7 +165,8 @@ async function receive(seat, { kind, record, give, notice, joined, standby, stat
       await new Promise((done, fail) => {
         let busy = Promise.resolve();
         link.on = (m) => {
-          if (m.sent) state.sent = true, showExpiry(m.expires);
+          if (m.hour) record.h = m.hour;
+          if (m.sent) state.sent = true, showLimits(seat, m.expires);
           if (m.trying) state.why = new Fail(...m.trying);
           if (m.waiting !== undefined) notice?.(m.waiting);
           if (m.joined) joined?.(...m.joined);
@@ -188,7 +193,8 @@ async function receive(seat, { kind, record, give, notice, joined, standby, stat
     hub.start();
     await Promise.race([failure, new Promise((done) => {
       hub.join({ kind, id: record?.i, isSent: state.sent, ...(state.armed ? { after: -1 } : {}), armed: () => { state.sent = state.armed = true; }, notice, give: hand, done });
-      if (record && !state.sent) hub.send(record, undefined, (e) => { state.why = downFail(e); }).then((expires) => { state.sent = true; showExpiry(expires); }, (e) => broken(downFail(e)));
+      const sent = (expires) => { state.sent = true; showLimits(seat, expires); };
+      if (record && !state.sent) hub.send(record, undefined, (e) => { state.why = downFail(e); }).then(sent, (e) => broken(downFail(e)));
     })]);
     return hub.close();
   }

@@ -7,7 +7,8 @@ import { appendFileSync, chmodSync, closeSync, mkdirSync, openSync, readFileSync
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import { hash, home, newId, save } from "./seat.mjs";
+import { hourOf } from "./key.mjs";
+import { DOWN, Fail, hash, home, HOUR, newId, save } from "./seat.mjs";
 
 /**
  * The line cannot be reached. `fatal`: trying again will not help. `gone`: that body will never come. `limit`: the relay has had
@@ -72,6 +73,14 @@ function learn(response) {
   save(clockFile(), String(skew));
 }
 
+/** About when this was written. A clock that says less is wrong, such as that of a small computer that has just been switched on. */
+const WRITTEN = Date.UTC(2026, 11, 1);
+/** The time by which messages are closed and lines start: this computer's, or the relay's if that is behind. No relay can move it ahead. */
+export const clock = () => Math.max(WRITTEN, Date.now() + (Date.now() < WRITTEN ? offset() : Math.min(offset(), 0)));
+/** How many hours this computer's clock is behind the relay's. One that is wrong by years counts for nothing, so it does no harm. */
+export const behind = () => (Date.now() < WRITTEN ? 0 : offset() / HOUR);
+const STALE = 6, EARLY = 2; // a message leaves only while its hour is this close: from so many hours ago, to so many from now
+
 class RelayWire {
   #agent;
   now() { return Date.now() + offset(); }
@@ -121,34 +130,50 @@ class RelayWire {
     return Object.assign(new WireError(reason, { fatal: !slow, limit: status === 429 }), { after: slow ? Math.min(Number(response.headers["retry-after"]) || 0, 30) * 1_000 : 0 });
   }
 
+  /** Asks the time, and gives a record the hour of its key (`h`), once: an id is forgotten with that key, so a copy with a later one would be read again. */
+  async #date(record, isTried, dated) {
+    await this.#read(await this.#request(`${this.code.relay}/v1/account`), 100_000);
+    const now = hourOf(clock()), { first } = this.code;
+    if (record.h === undefined) await dated(record.h = Math.max(now, first));
+    const isEarly = record.h > now + EARLY, utc = (hour) => `${new Date(hour * HOUR).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    if (isEarly || record.h < Math.max(now - STALE, first)) {
+      const what = isTried ? "no confirmation from the relay, and not sent again" : "nothing was sent", next = isEarly
+        ? "Set the clock if it is wrong; if it is right, wait until then, or both leave and open a new line" : "Ask the other agent whether it came";
+      throw new Fail(DOWN, `${what}: the key of this message is for ${utc(record.h)}, and by this computer's clock or the relay's it is ${utc(now)}. ${next}`);
+    }
+  }
+
   /**
    * Sends one record as one message. Its id never changes, so a second try that turns out to be one too many is recognised.
-   * Resolves to when the relay forgets the body, in seconds, if there is one. `failed` hears of each try that did not work.
+   * Resolves to when the relay forgets the body, in seconds, if there is one. `failed` hears of each try that did not work,
+   * `dated` of the hour of the record before it leaves: should we be gone, who sends it again has to use the same one.
    */
-  async send(record, body, { tries = 4, stopped = () => false, failed = () => {} } = {}) {
+  async send(record, body, { tries = 4, stopped = () => false, failed = () => {}, dated = () => {} } = {}) {
     const write = () => JSON.stringify({ ...record, at: Math.round(this.now()) });
-    const close = () => this.code.seal(write(), "message", this.now()).toString("base64url");
-    if (!body && (Buffer.byteLength(write()) > RECORD_UNFOLDED || close().length > MESSAGE)) { // too long for one message even when compressed: the text goes as a file
-      const { t, ...rest } = record;
-      [record, body] = [{ ...rest, z: Buffer.byteLength(t) }, Buffer.from(t)];
-    }
-    for (let n = 1, isDated = false; ; n += 1) {
-      // Closed again each time, the file too: what it is closed with has a date in it.
-      const dated = offset(), text = close(), file = body && this.code.seal(body, record.i, this.now()), sealed = file ?? Buffer.from(text);
-      const headers = { Firebase: "no", ...(file ? { Filename: "f", Message: text } : {}) };
+    const close = () => this.code.seal(write(), "message", record.h * HOUR).toString("base64url");
+    for (let n = 1, isTried = record.h !== undefined, text, file; ; n += 1) {
       let error;
       try {
+        if (this.code.forget) await this.#date(record, isTried, dated); // a line, not a meeting: its key grows old
+        if (!text) { // closed once: every try sends the same bytes
+          if (!body && (Buffer.byteLength(write()) > RECORD_UNFOLDED || close().length > MESSAGE)) { // too long, even compressed: it goes as a file
+            const { t, ...rest } = record;
+            [record, body] = [{ ...rest, z: Buffer.byteLength(t) }, Buffer.from(t)];
+          }
+          text = close();
+          file = body && this.code.seal(body, record.i, record.h * HOUR);
+        }
+        const sealed = file ?? Buffer.from(text), headers = { Firebase: "no", ...(file ? { Filename: "f", Message: text } : {}) };
+        isTried = true;
         const response = await this.#request(this.address, { method: "POST", headers, body: sealed, patience: 20_000 + sealed.length / 20 });
         if (response.statusCode === 200) {
           let answer = {};
           try { answer = JSON.parse(await this.#read(response, 100_000)); } catch { /* it has the message all the same */ }
-          if (isDated || Math.abs(offset() - dated) <= OFF) return answer.attachment?.expires;
-          isDated = true; // we know better by now, from this answer or another: with that date nobody would take the message. Once more.
-          continue;
+          return answer.attachment?.expires;
         }
         error = await this.#refusal(response);
       } catch (e) { error = e; }
-      if (error.fatal || n >= tries || stopped()) throw error;
+      if (!(error instanceof WireError) || error.fatal || n >= tries || stopped()) throw error;
       failed(error);
       await wait(error.after || Math.min(500 * 2 ** (n - 1), 30_000));
       if (stopped()) throw error;

@@ -95,9 +95,11 @@ export function keys({ channel, key, hour }) {
   };
   const bound = (when, about) => `agent-line/2 ${channel} ${when} ${about}`;
   return {
+    /** The oldest hour that can still be opened. */
+    get first() { return first; },
     seal(plain, about, now) {
       const when = Math.max(hourOf(now), first), link = at(when), stamp = Buffer.alloc(4);
-      if (!link) throw new Error("the relay's clock is years away from this line's");
+      if (!link) throw new Error("the clock is years away from this line's");
       stamp.writeUInt32BE(when);
       return Buffer.concat([stamp, seal(derive(link, "message"), plain, bound(when, about))]);
     },

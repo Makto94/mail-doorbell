@@ -10,7 +10,7 @@ import { envelope, readCode } from "./code.mjs";
 import { hourOf, keys, lineOf, meet, supported } from "./key.mjs";
 import { DOWN, Fail, hash, home, HOUR, isName, LIMIT, newId, USAGE } from "./seat.mjs";
 import { beginning, clean, HEAD, LONG, render, size } from "./text.mjs";
-import { byLine, openWire } from "./wire.mjs";
+import { byLine, clock, openWire } from "./wire.mjs";
 
 const ID = /^[0-9a-f]{12}$/;
 
@@ -41,7 +41,7 @@ export const valid = (r) => Boolean(r) && typeof r === "object" && isId(r.i) && 
 export const newRecord = (seat, k, more = {}) => ({ i: newId(), s: seat.id, f: seat.name, k, at: Date.now(), ...more });
 
 /** The way to the other agent, for a seat that is not alone. */
-export const wireOf = ({ met, code }) => openWire(met ? { ...met, ...keys(met) } : readCode(code));
+export const wireOf = ({ met, code }) => openWire(met ? Object.assign(keys(met), met) : readCode(code));
 
 /** Throws old keys away, by the relay's clock or ours, whichever is behind: too late does little harm, too soon would end the line. */
 export function forgetKeys(seat, wire, told) {
@@ -63,8 +63,6 @@ const OLD = 3; // how many greetings from before we came get an answer
 const AGAIN = 6 * HOUR; // the relay keeps a greeting for 12 hours: it is said again before that
 const STUCK = 2_000; // a handshake that does not end this soon after an answer never will
 const NO_WELCOME = 20_000; // after this long whoever answered is gone, and its half of the handshake too
-/** About when this was written. A clock that says less is wrong, such as that of a small computer that has just been switched on. */
-const WRITTEN = Date.UTC(2026, 11, 1);
 const LEFT = "this place has been left";
 const GRACE = 10_000; // how long after a wrong welcome the right one may still come
 
@@ -158,7 +156,7 @@ class Meeting {
       this.#attempts.delete(oldest);
     }
     // The line starts a day before this hour: if our clock and the relay's are ahead now, there is a key for when they are right again.
-    const { relay, channel, key } = this.#code, peer = { id: s, name: f }, hour = hourOf(Math.max(WRITTEN, Math.min(this.wire.now(), Date.now()))) - 25;
+    const { relay, channel, key } = this.#code, peer = { id: s, name: f }, hour = hourOf(clock()) - 25;
     const tls = meet(true, this.#code.psk, () => context(channel, id, hour, this.#us, peer), {
       flight: (bytes) => this.#say("answer", id, { z: hour, t: base64(bytes) }),
       done: (root) => this.#try(() => {
@@ -371,7 +369,8 @@ export class Hub {
     this.#sends.add(job);
     try {
       if (record.k === "ask" || record.k === "ping" || !this.#wire) await this.#ready;
-      if (!job.stop) job.expires = await this.#wire.send(record, undefined, { tries: Infinity, stopped: () => job.stop, failed });
+      const options = { tries: Infinity, stopped: () => job.stop, failed, dated: (hour) => link?.post({ hour }) };
+      if (!job.stop) job.expires = await this.#wire.send(record, undefined, options);
     } finally { this.#sends.delete(job); }
     if (!job.stop) for (const w of this.#waiters) if (w.id === record.i) this.#armLate(w);
     return job.expires;
@@ -545,7 +544,7 @@ export class Hub {
     }
     if (!moved && !this.dirty) return;
     // Between two computers an id goes when the key of its message has gone, so it does not matter what the relay plays back, or when.
-    const { met } = this.seat, past = met ? met.hour * HOUR : Date.now() - DAY - HOUR, other = met?.peer.id;
+    const { met } = this.seat, past = met ? this.#wire.code.first * HOUR : Date.now() - DAY - HOUR, other = met?.peer.id;
     for (const list of [this.#seen, this.#peers]) for (const [id, at] of list) if ((Array.isArray(at) ? at[1] : at) < past && id !== other) list.delete(id);
     this.dirty = false;
     const cursor = this.#wire.local ? this.#saved : Math.min(this.#saved ?? 0, ...this.#queue.filter((q) => q.message).map((q) => q.cursor));
