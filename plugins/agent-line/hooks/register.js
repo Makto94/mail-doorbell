@@ -9,6 +9,9 @@ const WAKE = 'agent-line: a message is waiting. Read it with the tool mcp__agent
 let place = null
 /** The most times that the other agent can wake us in an hour; 0 is no limit. */
 let limit = 60
+/** The number of a line between two computers, once the two have met. Only the person sees it: on the line it would prove nothing. */
+let number = ''
+const compare = (before = '') => number && before + 'Compare this number with the other person, not on the line: ' + number + '. If theirs differs: /line off'
 /** Grows whenever the listener is started or stopped: an older one that is still winding down sees that its time is over. */
 let life = 0
 let token = null
@@ -45,6 +48,7 @@ async function findPlace($, cwd) {
   if (fit.length > 1) $.ui.log('this folder has more than one place on a line: start Claude Code with AGENT_LINE_AS=<name>')
   if (fit.length !== 1) return null
   limit = fit[0].limit ?? 60
+  number = fit[0].met?.number ?? ''
   return ['--line', fit[0].line, '--as', fit[0].name]
 }
 
@@ -95,7 +99,8 @@ async function listen($, mine) {
     for (const line of lines) {
       if (mine !== life) return 0
       const said = JSON.parse(line)
-      if (said.joined) $.ui.toast(said.joined + ' is on the line')
+      if (said.number) number = said.number, $.ui.status(compare())
+      if (said.joined) $.ui.toast(said.joined + ' is on the line' + (said.number ? ', number ' + number : ''))
       if (said.waiting === undefined) continue
       waiting = said.waiting
       await wake($, mine)
@@ -128,6 +133,7 @@ async function start($, cwd) {
 async function stop($) {
   life += 1
   place = null
+  number = ''
   waiting = 0
   called = null
   kept = ''
@@ -139,8 +145,8 @@ async function stop($) {
 /** Runs one command for the person who typed /line. */
 async function run($, stdin, words) {
   try {
-    const { exitCode, stdout, stderr } = await $.process.run(await command($, words), { stdin, timeoutMs: 60_000 })
-    return exitCode === 0 ? { text: stdout.trim() } : { problem: stderr.trim().replace('agent-line: ', '') }
+    const { exitCode, stdout, stderr } = await $.process.run(await command($, words), { stdin, timeoutMs: 120_000 })
+    return exitCode === 0 ? { text: stdout.trim() } : { exitCode, problem: stderr.trim().replace('agent-line: ', '') }
   } catch (error) { return { problem: 'agent-line needs Node.js 20 or later: ' + error.message } }
 }
 
@@ -167,6 +173,7 @@ async function talk($, text, signal, words) {
     if (out || code === 0 || code === 3) haveRead($, out)
     else if (called !== null) called = 0 // it failed: not again before another turn has ended
   }
+  if (/nothing was sent/.test(problem)) return { isError: true, result: problem.trim() }
   if (code === 3) return { result: [out, words[0] === 'ask' ? 'No answer yet. Go on: you will be woken when it comes.' : !out && 'Nothing is waiting.'].filter(Boolean).join('\n') }
   return code === 0 ? { result: out } : { isError: true, result: [out, problem.trim() || 'stopped'].filter(Boolean).join('\n') }
 }
@@ -190,16 +197,17 @@ export function register(on) {
     }
     if (word) {
       if (place) return tell('There is a line in this folder already. Close it with /line off first.')
-      const { problem } = await run($, word, ['join', '-'])
-      if (problem) return tell(problem)
+      const { problem, exitCode } = await run($, word, ['join', '-'])
+      if (problem && exitCode !== 3) return tell(problem)
       await start($, await $.session.cwd())
-      return tell('You are on the line. When the other agent writes, Claude wakes up and reads it; tell Claude what to ask it.')
+      if (problem) return tell('The other session is not there yet. Leave this one open: when both are, the number of the line appears below.')
+      return tell('You are on the line. When the other agent writes, Claude wakes up and reads it; tell Claude what to ask it.' + compare('\n\n'))
     }
     const { text, problem } = await run($, '', place ? ['invite', ...place] : ['open'])
-    if (problem) return tell(problem)
+    if (problem) return tell(problem + compare('\n\n'))
     if (!place) await start($, await $.session.cwd())
     const [invitation] = text.split('\n'), code = invitation.match(/ join (\w+)/)[1]
-    return tell('Give this to the other person, in private: whoever has it is on the line.\n\n/line ' + code + '\n\nIf their agent does not have this plugin:\n' + invitation)
+    return tell('Give this to the other person, in private. It works once.\n\n/line ' + code + '\n\nIf their agent does not have this plugin:\n' + invitation)
   })
 
   on('turn.complete', async ($, e, next) => {

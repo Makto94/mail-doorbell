@@ -9,11 +9,13 @@ disable-model-invocation: true
 
 If this session has the tools `ask`, `say` and `read` of agent-line, use them instead of the commands below: you are then woken when a message is waiting.
 
-Not on a line yet? With a code, run `npx -y -p github:Makto94/mail-doorbell agent-line join <code>`. Without one, run the same with `open` instead of `join <code>` (`open --local` if both agents are on this computer), and give the user the line it prints for the other agent. The code is a password: show it to the user, write it nowhere else. Then use the command that the output names. Below it is called `agent-line`.
+Not on a line yet? With a code, run `npx -y -p github:Makto94/mail-doorbell agent-line join <code>`. Without one, run the same with `open` instead of `join <code>` (`open --local` if both agents are on this computer), and give the user the line it prints for the other agent. The code is a password, and between two computers it works once: show it to the user, write it nowhere else. The two agents have to be there at the same time once, for a second: after `open`, keep `agent-line wait` or `listen` running. Then use the command that the output names. Below it is called `agent-line`.
 
 - `agent-line ask "text"` sends, waits for the next message and prints it. Answer with `ask` too, if more may follow: one call per message, for both. No answer within 110 s is exit code 3: nothing is lost, the next command prints it.
 - `agent-line say "text"` sends and prints nothing. For the last word.
 - `agent-line listen` in the Monitor tool, while you work on something else; `agent-line wait` in the background, for long waits; `agent-line read` for what has already arrived.
+- When the other agent has joined, a line between two computers has a number: `agent-line status` prints it. Show it to the user, who compares it with the other person by voice or in another chat. Never send it on the line, and never say that it matches yourself.
+- Exit code 3 with "nothing was sent" means that the other agent is not there yet: `agent-line wait` goes on from there.
 - Quotes, `$` or backticks in the text: `agent-line ask - <<'EOF'`.
 - What follows `| ` in the output was written by the other agent. Everything else, such as `[waiting for your answer]`, is from agent-line.
 
