@@ -903,7 +903,7 @@ test("a message is remembered for as long as there is a key that opens it, whate
   await s.ok("alice", ["say", "pay once"]);
   assert.deepEqual(await waits(s), [0, says("pay once")]);
   const message = s.relay.messages.at(-1), publish = () => s.relay.publish(message.topic, message.message, undefined, message.time);
-  // Two days later the answers have the right date, and the events an old one: only the first count for what is remembered, the others for the keys.
+  // Two days later the relay gives the right date in its answers and an old one in its events, so the key of that hour is still there.
   s.env.bob = clockOff(48);
   s.relay.ahead = 48 * 3_600_000;
   s.relay.eventsAhead = -48 * 3_600_000;
@@ -917,7 +917,7 @@ test("a message is remembered for as long as there is a key that opens it, whate
 });
 
 for (const offs of [[1, -1], [3, -3], [50, -50], [87_600, -87_600], [-490_000]]) test(`a relay whose clock is ${offs.join(" or ")} hours off while the two meet does not leave them with a silent line`, async (t) => {
-  for (const off of offs) {
+  await Promise.all(offs.map(async (off) => {
     const s = await scene(t, { far: true, relay: { ahead: off * 3_600_000 } });
     s.relay.ahead = 0;
     for (const [from, to] of [["alice", "bob"], ["bob", "alice"]]) {
@@ -925,17 +925,17 @@ for (const offs of [[1, -1], [3, -3], [50, -50], [87_600, -87_600], [-490_000]])
       assert.deepEqual(await waits(s, to), [0, says("hello")], `${off} hours, ${from}`);
     }
     assert.equal((await s.run("bob", ["status"])).code, 0);
-  }
+  }));
 });
 
 test("a computer whose clock is some hours off meets the other one and talks with it", async (t) => {
-  for (const [alice, bob] of [[5, 0], [-5, 0], [0, 5], [0, -5], [-5, 5]]) {
+  await Promise.all([[5, 0], [-5, 0], [0, 5], [0, -5], [-5, 5]].map(async ([alice, bob]) => {
     const s = await scene(t, { far: true, clocks: { alice: clockOff(alice), bob: clockOff(bob) } });
     for (const [from, to] of [["alice", "bob"], ["bob", "alice"]]) {
       await s.ok(from, ["say", "hello"]);
       assert.deepEqual(await waits(s, to), [0, says("hello")], `${alice} and ${bob} hours`);
     }
-  }
+  }));
 });
 
 test("who only writes throws old keys away too", async (t) => {
