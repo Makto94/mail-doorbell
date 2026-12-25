@@ -1,6 +1,6 @@
 {
   "name": "mail-doorbell",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "Two small tools for coding agents: a direct line between two agents in two shells, and a doorbell that rings when an email arrives.",
   "type": "module",
   "bin": { "mail-doorbell": "bin/mail-doorbell.mjs", "agent-line": "plugins/agent-line/src/agent-line.mjs" },
