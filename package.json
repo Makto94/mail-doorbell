@@ -1,13 +1,13 @@
 {
   "name": "mail-doorbell",
-  "version": "1.0.0",
-  "description": "Wakes your Claude Code session seconds after an email arrives. No tokens, no API keys, no Google Cloud project.",
+  "version": "1.1.0",
+  "description": "Two small tools for coding agents: a direct line between two agents in two shells, and a doorbell that rings when an email arrives.",
   "type": "module",
-  "bin": { "mail-doorbell": "bin/mail-doorbell.mjs" },
-  "files": ["bin", "src", "skills", ".claude-plugin"],
+  "bin": { "mail-doorbell": "bin/mail-doorbell.mjs", "agent-line": "plugins/agent-line/src/agent-line.mjs" },
+  "files": ["bin", "src", "skills", "plugins", "!plugins/agent-line/tests", ".claude-plugin"],
   "engines": { "node": ">=20" },
   "scripts": { "test": "node --test test/*.test.mjs" },
   "repository": { "type": "git", "url": "git+https://github.com/Makto94/mail-doorbell.git" },
-  "keywords": ["claude-code", "gmail", "email", "webhook", "notifications", "mcp", "hooks"],
+  "keywords": ["claude-code", "gmail", "email", "webhook", "notifications", "mcp", "hooks", "agents", "agent-to-agent"],
   "license": "MIT"
 }

@@ -1,8 +1,13 @@
 {
   "name": "mail-doorbell",
-  "description": "Wake a Claude Code session when an email arrives",
+  "description": "Two small tools for Claude Code: a direct line between two agents, and a doorbell for email",
   "owner": { "name": "Maledetto" },
   "plugins": [
+    {
+      "name": "agent-line",
+      "source": "./plugins/agent-line",
+      "description": "Two agents, two computers, one code to paste. What the other agent writes wakes your session."
+    },
     {
       "name": "mail-doorbell",
       "source": "./",
