@@ -168,6 +168,7 @@ async function talk($, text, signal, words) {
     }
   } finally { signal.removeEventListener('abort', quit) }
   out = out.trimEnd()
+  problem = problem.replace(/^.* has joined\. .*\n?/gm, '') // it has the number of the line, which is for the person only
   if (words[0] !== 'say') {
     if (signal.aborted) { if (out) kept = out + '\n'; called = null; return { isError: true, result: 'stopped' } }
     if (out || code === 0 || code === 3) haveRead($, out)

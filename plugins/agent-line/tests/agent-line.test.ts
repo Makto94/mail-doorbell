@@ -5,7 +5,7 @@ const PROGRAM = ['node', '/plugin/src/agent-line.mjs']
 
 /** A computer with these places on a line, and a listener whose output the test writes. */
 function computer(on, seats, { drops = 0 } = {}) {
-  const s = { opened: [], closed: [], prompts: [], tools: [], ran: [], commands: [], pieces: [], readers: [], toasts: [], answer: { out: 'from bob\n', code: 0 }, reply: { exitCode: 0, stdout: '', stderr: '' } }
+  const s = { opened: [], closed: [], prompts: [], tools: [], ran: [], commands: [], pieces: [], readers: [], toasts: [], states: [], answer: { out: 'from bob\n', code: 0 }, reply: { exitCode: 0, stdout: '', stderr: '' } }
   mock.env(on, { HOME: '/home/alice' })
   s.clock = mock.clock(on)
   on('session.start', () => ({ cwd: '/work' }))
@@ -16,7 +16,7 @@ function computer(on, seats, { drops = 0 } = {}) {
   on('tool.register', ($, e) => { s.tools.push(e.name); return { value: { tool: e.name } } })
   on('command.register', () => ({ value: undefined }))
   on('ui.log', () => ({ value: undefined }))
-  on('ui.status', () => ({ value: undefined }))
+  on('ui.status', ($, e) => { s.states.push(e.text); return { value: undefined } })
   on('ui.toast', ($, e) => { s.toasts.push(e.text); return { value: undefined } })
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_ROOT: '/plugin' } }))
   on('process.run', ($, e) => { s.commands.push([e.argv.slice(2), e.init?.stdin]); return { value: { isStdoutTruncated: false, isStderrTruncated: false, ...s.reply } } })
@@ -194,4 +194,48 @@ test('a listener that ends badly starts again after a while', async ($, on) => {
   await s.clock.advance(30_000)
   await s.settled(() => s.opened.length === 2)
   expect(s.opened.length).toBe(2)
+})
+
+test('the number goes to the toast and the status, never into a prompt', async ($, on) => {
+  const s = computer(on, [SEAT])
+  await $.session.start(START)
+  s.print({ stream: 'stdout', text: '{"joined":"b","number":"aaaa-bbbb-cccc-dddd"}\n{"waiting":1}\n' })
+  await s.settled(() => s.prompts.length === 1)
+  expect(s.toasts).toEqual(['b is on the line, number aaaa-bbbb-cccc-dddd'])
+  expect(JSON.stringify(s.prompts).includes('aaaa')).toBe(false)
+  expect([s.states.length, s.states[0].includes('aaaa-bbbb-cccc-dddd')]).toEqual([1, true])
+  s.reply = { exitCode: 2, stdout: '', stderr: 'agent-line: the code let in one agent\n' }
+  expect((await $.command.run({ command: 'line', args: '' })).text).toMatch(/one agent\n\nCompare .*aaaa-bbbb-cccc-dddd/)
+})
+
+test('the number does not reach Claude through a tool that fails', async ($, on) => {
+  const s = computer(on, [SEAT])
+  await $.session.start(START)
+  const joined = 'agent-line: bob has joined. The number of this line is aaaa-bbbb-cccc-dddd. Show it to your user: x\n'
+  s.answer = { out: '', error: joined + 'agent-line: the quota is used up\n', code: 4 }
+  expect(await $.tool.call({ tool: 'mcp__agent-line__ask', text: 'x' })).toEqual({ isError: true, result: 'agent-line: the quota is used up' })
+})
+
+test('before the two have met a tool says that nothing was sent', async ($, on) => {
+  const s = computer(on, [SEAT])
+  await $.session.start(START)
+  s.answer = { out: '', error: 'agent-line: the other agent has not joined yet, and nothing was sent. x\n', code: 3 }
+  for (const tool of ['say', 'ask']) {
+    const r = await $.tool.call({ tool: 'mcp__agent-line__' + tool, text: 'x' })
+    expect([r.isError, /nothing was sent/.test(r.result)]).toEqual([true, true])
+  }
+})
+
+test('/line <code> keeps listening when the other one is not there, and shows the number when it is', async ($, on) => {
+  const seats = [], s = computer(on, seats)
+  await $.session.start(START)
+  seats.push({ ...SEAT, name: 'b' })
+  s.reply = { exitCode: 3, stdout: 'You are b.\n', stderr: 'agent-line: who opened the line is not there yet, and nothing was sent. x\n' }
+  expect((await $.command.run({ command: 'line', args: '2abc' })).text).toMatch(/not there yet/)
+  await s.settled(() => s.opened.length === 1)
+  expect(s.opened.length).toBe(1)
+  await $.command.run({ command: 'line', args: 'off' })
+  seats[0] = { ...SEAT, name: 'b', met: { number: 'aaaa-bbbb-cccc-dddd' } }
+  s.reply = { exitCode: 0, stdout: 'You are b.\n', stderr: '' }
+  expect((await $.command.run({ command: 'line', args: '2abc' })).text).toMatch(/aaaa-bbbb-cccc-dddd/)
 })
