@@ -1057,6 +1057,20 @@ test("a message that was not confirmed is not sent again with a key that is hour
   assert.deepEqual([(await said.over).code, s.relay.posts], [5, posts + 1]);
 });
 
+test("a place that is left while something is being written there does not come back", async (t) => {
+  const s = await scene(t), before = process.env.AGENT_LINE_HOME;
+  process.env.AGENT_LINE_HOME = s.home("bob");
+  t.after(() => { if (before === undefined) delete process.env.AGENT_LINE_HOME; else process.env.AGENT_LINE_HOME = before; });
+  let left;
+  new Seat(s.seat("bob")).update(() => {
+    left = s.run("bob", ["leave"]);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000); // it is there by now, and this is not over
+    return { limit: 1 };
+  });
+  assert.equal((await left).code, 0);
+  assert.throws(() => s.seat("bob"), /ENOENT/);
+});
+
 test("a join that overlaps the end of the meeting does not bring the code back", async (t) => {
   const s = await opened(t), flag = path.join(s.dir, "flag").replaceAll("\\", "/");
   let welcome = null;

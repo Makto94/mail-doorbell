@@ -53,7 +53,12 @@ const load = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } 
 export class Seat {
   constructor(data) { Object.assign(this, data); }
   get folder() { return path.join(home(), "seats", `${this.line}.${this.name}`); }
-  drop() { rmSync(this.folder, { recursive: true, force: true, maxRetries: 5 }); }
+  /** Leaves this place. Under the lock: who was about to write finds nothing left to write to. */
+  drop() {
+    const all = { recursive: true, force: true, maxRetries: 5 };
+    this.#alone(() => { for (const name of readdirSync(this.folder)) if (name !== "lock") rmSync(path.join(this.folder, name), all); });
+    for (let tries = 0; tries < 20; tries += 1) try { return rmdirSync(this.folder); } catch { pause(10); } // unless somebody looks in, or joins again
+  }
   /** Between two computers, and the other agent has not been met. */
   get isAlone() { return this.role !== undefined && !this.met; }
 
@@ -71,6 +76,14 @@ export class Seat {
    * `isNew` makes it.
    */
   update(change, isNew = false) {
+    return this.#alone(() => {
+      if (!this.refresh() && !isNew) return false;
+      Object.assign(this, change(this));
+      save(path.join(this.folder, "seat.json"), JSON.stringify(this));
+      return true;
+    }, isNew);
+  }
+  #alone(work, isNew) {
     const lock = path.join(this.folder, "lock");
     for (let tries = 0; ; tries += 1) {
       if (isNew) mkdirSync(this.folder, { recursive: true, mode: 0o700 });
@@ -81,12 +94,7 @@ export class Seat {
         pause(10);
       }
     }
-    try {
-      if (!this.refresh() && !isNew) return false;
-      Object.assign(this, change(this));
-      save(path.join(this.folder, "seat.json"), JSON.stringify(this));
-      return true;
-    } finally { try { rmdirSync(lock); } catch { /* gone with the place */ } }
+    try { return work(); } finally { try { rmdirSync(lock); } catch { /* gone with the place */ } }
   }
 
   /** How far this seat has read (`cursor`), when each message of the last day was written (by id), and who else is there (by id: name, last heard). */
