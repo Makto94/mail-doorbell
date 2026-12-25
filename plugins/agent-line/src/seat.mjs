@@ -5,7 +5,7 @@
 // `pending` the lines that may come of it; after it, who opened keeps in `welcome` what the other one has not been told yet.
 
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -26,6 +26,7 @@ const TAKEN = new Set(["user", "system", "assistant", "human", "claude"]);
 export const isName = (name) => typeof name === "string" && NAME.test(name) && !TAKEN.has(name);
 export const HOUR = 3_600_000;
 export const home = () => path.resolve(process.env.AGENT_LINE_HOME || path.join(homedir(), ".agent-line"));
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export const newId = (bytes = 6) => randomBytes(bytes).toString("hex");
 export const hash = (data) => createHash("sha256").update(data).digest("hex").slice(0, 24);
 
@@ -42,7 +43,7 @@ export function save(file, data) {
   for (let tries = 0; ; tries += 1) {
     try { return renameSync(aside, file); } catch (error) {
       if (tries > 20 || !/EPERM|EACCES|EBUSY/.test(error.code)) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      pause(10);
     }
   }
 }
@@ -53,7 +54,6 @@ export class Seat {
   constructor(data) { Object.assign(this, data); }
   get folder() { return path.join(home(), "seats", `${this.line}.${this.name}`); }
   drop() { rmSync(this.folder, { recursive: true, force: true, maxRetries: 5 }); }
-  store() { save(path.join(this.folder, "seat.json"), JSON.stringify(this)); }
   /** Between two computers, and the other agent has not been met. */
   get isAlone() { return this.role !== undefined && !this.met; }
 
@@ -65,12 +65,28 @@ export class Seat {
     Object.assign(this, now);
     return true;
   }
-  /** Changes these fields on the disk and leaves the others as they are there. False when this place has been left. */
-  update(change) {
-    if (!this.refresh()) return false;
-    Object.assign(this, change);
-    this.store();
-    return true;
+  /**
+   * The only way to write a seat. `change` gets it as it is on the disk now, and returns the fields that become others. Nobody else
+   * writes meanwhile, so what has been thrown away, such as a code, never comes back. False when this place has been left, unless
+   * `isNew` makes it.
+   */
+  update(change, isNew = false) {
+    const lock = path.join(this.folder, "lock");
+    for (let tries = 0; ; tries += 1) {
+      if (isNew) mkdirSync(this.folder, { recursive: true, mode: 0o700 });
+      try { mkdirSync(lock); break; } catch (error) {
+        if (error.code === "ENOENT" && !isNew) return false;
+        if (tries > 2_000) throw error;
+        if (tries === 1_000) try { rmdirSync(lock); } catch { /* left behind ten seconds ago, by a process that was killed; or gone by now */ }
+        pause(10);
+      }
+    }
+    try {
+      if (!this.refresh() && !isNew) return false;
+      Object.assign(this, change(this));
+      save(path.join(this.folder, "seat.json"), JSON.stringify(this));
+      return true;
+    } finally { try { rmdirSync(lock); } catch { /* gone with the place */ } }
   }
 
   /** How far this seat has read (`cursor`), when each message of the last day was written (by id), and who else is there (by id: name, last heard). */

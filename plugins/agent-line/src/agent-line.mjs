@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOCALLY, newCode, readCode, relayOf } from "./code.mjs";
-import { checkNode, dial, downFail, Hub, newRecord, sayAll, valid, wait, wireOf } from "./hub.mjs";
+import { checkNode, dial, downFail, forgetKeys, Hub, newRecord, sayAll, sendWelcome, valid, wait, wireOf } from "./hub.mjs";
 import { checkName, DOWN, Fail, findSeat, home, HOUR, newId, NO_ANSWER, Seat, seats, USAGE } from "./seat.mjs";
 import { clean, HEAD, LONG, render, size } from "./text.mjs";
 import { byLine, openWire } from "./wire.mjs";
@@ -115,7 +115,11 @@ async function tell(seat, record, body, failed) {
     link.socket.destroy();
     if (sent) return sent.expires;
   }
-  return wire.send(record, body, { failed: (error) => failed(downFail(error)) });
+  const options = { failed: (error) => failed(downFail(error)) };
+  await sendWelcome(seat, options); // before it, the other agent does not know this line
+  const expires = await wire.send(record, body, options);
+  forgetKeys(seat, wire, wire.now());
+  return expires;
 }
 
 const unsure = (why) => (why ? new Fail(why.code, `not sent: ${why.message}`) : new Fail(DOWN, "no confirmation from the line: the message may not have been sent"));
@@ -329,17 +333,18 @@ function settle() {
   return installed ? "agent-line" : home() === path.join(homedir(), ".agent-line") ? "~/.agent-line/al" : slash(al);
 }
 
+const used = () => new Fail(USAGE, "this code has been used already, by an agent on this computer. For another line: agent-line open");
 /** Puts this folder on a line. Another line that the same name had here is over. `role` is for lines between two computers. */
 function sit(code, name, o, role) {
   const here = process.cwd(), line = readCode(code).channel.slice(2, 8), all = seats();
-  const seat = new Seat({ line, name, code, id: newId(), key: newId(16), dirs: [], limit: 60, role, ...all.find((s) => s.line === line && s.name === name) });
-  if (o.limit !== undefined) seat.limit = Number(o.limit);
-  seat.dirs = [...new Set([...seat.dirs, here])];
+  const seat = new Seat({ line, name, code, id: newId(), key: newId(16), dirs: [], limit: 60, role });
+  seat.update(({ met, dirs, limit }) => {
+    if (met) throw used();
+    return { dirs: [...new Set([...dirs, here])], limit: Number(o.limit ?? limit) };
+  }, true);
   for (const s of all) if (s.name === name && s.line !== line && s.dirs.includes(here)) {
-    const dirs = s.dirs.filter((d) => d !== here);
-    if (dirs.length) s.update({ dirs }); else s.drop();
+    if (s.dirs.length > 1) s.update(({ dirs }) => ({ dirs: dirs.filter((d) => d !== here) })); else s.drop();
   }
-  seat.store();
   return seat;
 }
 
@@ -347,7 +352,7 @@ const FREE = [..."abcdefghijklmnopqrstuvwxyz"];
 function invitation(seat, command = settle()) {
   if (seat.met || seat.role === "join") throw new Fail(USAGE, "the code let in one agent, and is used up. For another agent: open another line");
   const taken = [seat.name, ...Object.values(seat.progress.peers).map(([name]) => name)], as = FREE.find((name) => !taken.includes(name));
-  const run = seat.role ? `npx -y -p ${PACKAGE} agent-line` : command;
+  const run = readCode(seat.code).relay ? `npx -y -p ${PACKAGE} agent-line` : command;
   return `Give this to the other agent: in your project folder run \`${run} join ${seat.code} --as ${as}\` and follow what it prints.`;
 }
 
@@ -404,12 +409,12 @@ async function join(o, words) {
 /** Between two computers: the code is good for one meeting, and then it is gone. */
 async function joinFar(o, code, command, ours, old) {
   checkNode();
-  if (ours.some((s) => s.met)) throw new Fail(USAGE, "this code has been used already, by an agent on this computer. For another line: agent-line open");
+  if (ours.some((s) => s.met)) throw used();
   if (old?.role === "open") throw new Fail(USAGE, "this is the code of your own line: give it to the other agent");
   const free = FREE.find((name) => name !== "a" && !ours.some((s) => s.name === name)), seat = sit(code, old?.name ?? o.as ?? free, o, "join");
   try { await meetFirst(seat, Number(o.timeout ?? 110), () => {}); } catch (error) {
     if (error.code === NO_ANSWER) await print(guide(seat, command)); // the place is kept: the next command goes on
-    else if (error.code === USAGE || !(old || seat.pending)) seat.drop();
+    else if (seat.refresh() && seat.isAlone && (error.code === USAGE || !(old || seat.pending))) seat.drop();
     throw downFail(error);
   }
   await print(guide(seat, command));
@@ -419,8 +424,8 @@ const invite = async (o) => print(invitation(seatOf(o)));
 
 async function leave(o) {
   const seat = seatOf(o);
-  const dirs = seat.dirs.filter((dir) => dir !== process.cwd());
-  if (dirs.length) seat.update({ dirs }); else seat.drop();
+  const rest = (dirs) => dirs.filter((dir) => dir !== process.cwd());
+  if (rest(seat.dirs).length) seat.update(({ dirs }) => ({ dirs: rest(dirs) })); else seat.drop();
 }
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(130));

@@ -791,7 +791,7 @@ test("a line or a code of version 1, the same name twice, and a Node.js that is 
   assert.deepEqual([joined.code, /from agent-line 1.*agent-line open/.test(joined.err)], [2, true], joined.err);
   const file = path.join(s.home("alice"), "seats", `${s.seat("alice").line}.alice`, "seat.json"), seat = s.seat("alice");
   writeFileSync(file, JSON.stringify({ ...seat, code, role: undefined }));
-  for (const args of [["say", "x"], ["wait"], ["status"]]) assert.match((await s.run("alice", args)).err, /from agent-line 1/, args[0]);
+  for (const args of [["say", "x"], ["wait"], ["status"], ["invite"]]) assert.match((await s.run("alice", args)).err, /from agent-line 1/, args[0]);
   writeFileSync(file, JSON.stringify(seat));
   s.start("alice", ["listen"], { open: true });
   const twin = await s.run("bob", ["join", s.code, "--as", "alice"]);
@@ -935,6 +935,59 @@ test("a computer whose clock is some hours off meets the other one and talks wit
       await s.ok(from, ["say", "hello"]);
       assert.deepEqual(await waits(s, to), [0, says("hello")], `${alice} and ${bob} hours`);
     }
+  }
+});
+
+test("who only writes throws old keys away too", async (t) => {
+  const s = await scene(t, { far: true }), start = s.seat("alice").met.hour;
+  s.relay.ahead = 30 * 3_600_000;
+  s.env.alice = clockOff(30);
+  writeFileSync(path.join(s.dir, "f"), "x");
+  await s.ok("alice", ["say", "thirty hours later"]);
+  assert.ok([5, 6].includes(s.seat("alice").met.hour - start));
+  s.relay.ahead = 60 * 3_600_000;
+  s.env.alice = clockOff(60);
+  await s.ok("alice", ["file", path.join(s.dir, "f")]);
+  assert.ok([35, 36].includes(s.seat("alice").met.hour - start));
+});
+
+test("a join that overlaps the end of the meeting does not bring the code back", async (t) => {
+  const s = await opened(t), flag = path.join(s.dir, "flag").replaceAll("\\", "/");
+  let welcome = null;
+  s.relay.change = (e) => (s.read(e)?.k === "welcome" ? (welcome = e, null) : e);
+  s.start("alice", ["listen"], { open: true });
+  const first = s.start("bob", ["join", s.code, "--as", "bob"]);
+  await until(() => welcome);
+  // The second one has just read what is on the disk, and is slow to go on.
+  s.env.bob = preload(`import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const read = fs.readFileSync; let n = 0;
+    fs.readFileSync = (f, ...more) => { const text = read(f, ...more); if (String(f).endsWith("seat.json") && ++n === 2) {
+      fs.writeFileSync(${JSON.stringify(flag)}, ""); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000); } return text; }; syncBuiltinESMExports();`);
+  const second = s.start("bob", ["join", s.code, "--as", "bob", "--timeout", "5"]);
+  await until(() => existsSync(flag));
+  s.relay.change = (e) => e;
+  s.relay.publish(welcome.topic, welcome.message);
+  assert.equal((await first.over).code, 0);
+  assert.equal((await second.over).code, 2);
+  s.env.bob = {};
+  assert.ok(s.seat("bob").met && !disk(s, "bob").includes(s.code));
+  await s.ok("alice", ["say", "still on the line"]);
+  assert.deepEqual(await waits(s), [0, says("still on the line")]);
+});
+
+test("a welcome that is still to be sent goes out before what is said", async (t) => {
+  for (const args of [["say", "are you there"], ["file", "f"]]) {
+    const s = await opened(t);
+    s.relay.change = (e) => { if (s.read(e)?.k === "finish") s.relay.always = [503, 50300]; return e; };
+    const alice = s.start("alice", ["listen"], { open: true }), bob = s.start("bob", ["join", s.code, "--as", "bob"]);
+    await until(() => alice.lines().length === 1);
+    alice.child.kill("SIGKILL");
+    await alice.over;
+    Object.assign(s.relay, { always: null, change: (e) => e });
+    writeFileSync(path.join(s.dir, "alice", "f"), "x");
+    await s.ok("alice", args);
+    assert.equal((await bob.over).code, 0);
+    assert.match((await waits(s))[1], args[0] === "say" ? /\| are you there/ : /\[file .* 1 B\]/);
+    assert.equal(s.seat("alice").welcome, undefined);
   }
 });
 

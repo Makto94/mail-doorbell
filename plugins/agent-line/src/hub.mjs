@@ -43,6 +43,20 @@ export const newRecord = (seat, k, more = {}) => ({ i: newId(), s: seat.id, f: s
 /** The way to the other agent, for a seat that is not alone. */
 export const wireOf = ({ met, code }) => openWire(met ? { ...met, ...keys(met) } : readCode(code));
 
+/** Throws old keys away, by the relay's clock or ours, whichever is behind: too late does little harm, too soon would end the line. */
+export function forgetKeys(seat, wire, told) {
+  const next = seat.met && wire.code.forget(Math.min(told, Date.now()));
+  if (next) seat.update(({ met }) => (met.hour < next.hour ? { met: { ...met, ...next } } : {}));
+}
+
+/** Lets the other agent in. Until the relay has this message the seat keeps what it takes to write it again. */
+export async function sendWelcome(seat, options) {
+  if (!seat.welcome) return;
+  const { welcome: { channel, key, attempt }, met } = seat, wire = openWire({ relay: met.relay, channel, ...envelope(channel, key) });
+  await wire.send(newRecord(seat, "welcome", { r: attempt, t: prove(met, "welcome", attempt) }), undefined, options);
+  if (!seat.update(() => ({ welcome: undefined }))) throw new Fail(USAGE, LEFT);
+}
+
 /** The most handshakes that can still end well: for who opened those it has answered, for who joins those it waits to hear about. */
 const LIVE = 8;
 const OLD = 3; // how many greetings from before we came get an answer
@@ -51,6 +65,7 @@ const STUCK = 2_000; // a handshake that does not end this soon after an answer 
 const NO_WELCOME = 20_000; // after this long whoever answered is gone, and its half of the handshake too
 /** About when this was written. A clock that says less is wrong, such as that of a small computer that has just been switched on. */
 const WRITTEN = Date.UTC(2026, 11, 1);
+const LEFT = "this place has been left";
 const GRACE = 10_000; // how long after a wrong welcome the right one may still come
 
 /** What both sides must agree on, beside the code: who met whom, where and when. A list, so that nothing in one field can pass for another. */
@@ -99,11 +114,10 @@ class Meeting {
     this.wire.send(newRecord(this.seat, k, { r: attempt, ...more }), undefined, { tries: Infinity, stopped: () => this.#isOver, failed: this.trouble })
       .catch((error) => this.#try(() => { throw downFail(error); }));
   }
-  #keep(change) { if (!this.seat.update(change)) throw new Fail(USAGE, "this place has been left"); }
+  #keep(change) { if (!this.seat.update(change)) throw new Fail(USAGE, LEFT); }
   /** The write that keeps the key of the line throws the code away: there is no second time. */
   #end(change) {
-    this.seat.refresh();
-    if (!this.seat.met) this.#keep({ code: undefined, pending: undefined, ...change });
+    this.#keep(({ met }) => (met ? {} : { code: undefined, pending: undefined, ...change }));
     this.close();
     this.met();
   }
@@ -176,7 +190,7 @@ class Meeting {
       // From `finish` on the other side may let us in at any moment. Should we be gone by then, the next process has to know the line.
       done: (root) => this.#try(() => {
         const { peer, hour } = attempt, line = { attempt: id, relay: this.#code.relay, ...lineOf(root), hour, peer };
-        this.#keep({ pending: [...(this.seat.pending ?? []), line].slice(-LIVE) });
+        this.#keep(({ pending = [] }) => ({ pending: [...pending, line].slice(-LIVE) }));
         attempt.proof = prove(line, "finish", id);
         this.#again(NO_WELCOME);
       }),
@@ -230,7 +244,10 @@ export class Hub {
   start() {
     if (this.#closed) return;
     if (this.seat.isAlone) this.seat.refresh(); // whoever held the line before us may have ended the meeting
-    if (this.seat.welcome) return this.#welcome();
+    if (this.seat.welcome) {
+      return sendWelcome(this.seat, { tries: this.#wasLive ? Infinity : 4, stopped: () => this.#closed, failed: this.#trouble })
+        .then(() => this.start()).catch((error) => { if (!this.#closed) this.failed(downFail(error)); });
+    }
     if (!this.seat.isAlone) this.#wire ??= wireOf(this.seat), this.#hasMet();
     else this.#meeting ??= new Meeting(this.seat, { met: () => this.#meet(), failed: this.failed, trouble: this.#trouble, warn: () => this.#warn() });
     const meeting = this.#meeting;
@@ -239,7 +256,7 @@ export class Hub {
       settled: () => { if (this.#stream === stream) this.#up(); },
       restarted: () => { this.#cursor = this.#saved = null; for (const item of this.#queue) item.cursor = null; },
       down: (error) => this.#down(stream, error),
-      clock: (told) => { if (!meeting && !this.#closed) this.#forget(told); },
+      clock: (told) => { if (!meeting && !this.#closed) forgetKeys(this.seat, this.#wire, told); },
     });
   }
 
@@ -267,15 +284,6 @@ export class Hub {
     this.start();
   }
 
-  /** Lets the other agent in. Until the relay has this message the seat keeps what it takes to write it again. */
-  #welcome() {
-    const { welcome: { channel, key, attempt }, met } = this.seat, wire = openWire({ relay: met.relay, channel, ...envelope(channel, key) });
-    const record = newRecord(this.seat, "welcome", { r: attempt, t: prove(met, "welcome", attempt) });
-    wire.send(record, undefined, { tries: this.#wasLive ? Infinity : 4, stopped: () => this.#closed, failed: this.#trouble })
-      .then(() => { this.seat.update({ welcome: undefined }); this.start(); })
-      .catch((error) => { if (!this.#closed) this.failed(downFail(error)); });
-  }
-
   /** The code has let in somebody else. A listener stays: if that was a lie, the right welcome still comes. The others end. */
   #warn() {
     this.log("this code has been used already. If that was not you, somebody else has read it: tell the other person, and ask for a new code");
@@ -283,12 +291,6 @@ export class Hub {
       if (!this.#meeting || this.#closed || this.#waiters.some((w) => /listen|watch/.test(w.kind))) return;
       this.failed(new Fail(USAGE, "this code opens no line any more: ask the other agent for a new one"));
     }, GRACE);
-  }
-
-  /** Throws old keys away, by the relay's clock or ours, whichever is behind: too late does little harm, too soon would end the line. */
-  #forget(told) {
-    const { met } = this.seat, next = met && this.#wire.code.forget(Math.min(told, Date.now()));
-    if (next) this.seat.update({ met: { ...met, ...next } });
   }
 
   #down(stream, error) {
