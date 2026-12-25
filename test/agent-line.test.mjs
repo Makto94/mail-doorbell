@@ -938,6 +938,20 @@ test("a computer whose clock is some hours off meets the other one and talks wit
   }));
 });
 
+test("a message with a date from before its key arrives, and only once", async (t) => {
+  await Promise.all([-2, -5].map(async (off) => {
+    const s = await scene(t, { far: true, clocks: { bob: clockOff(off) } });
+    s.relay.ahead = off * 3_600_000; // by what the relay says now, and bob's computer too, the line has not started yet
+    await s.ok("alice", ["say", "hello"]); // from now on alice knows what the relay says
+    await s.ok("alice", ["say", "pay once"]);
+    assert.deepEqual(await waits(s), [0, says("hello", "pay once")], `${off} hours`);
+    const { topic, message, time } = s.relay.messages.at(-1), bob = waits(s);
+    await wait(1_500);
+    s.relay.publish(topic, message, undefined, time);
+    assert.deepEqual(await bob, [3, ""], `${off} hours`);
+  }));
+});
+
 test("who only writes throws old keys away too", async (t) => {
   const s = await scene(t, { far: true }), start = s.seat("alice").met.hour;
   s.relay.ahead = 30 * 3_600_000;

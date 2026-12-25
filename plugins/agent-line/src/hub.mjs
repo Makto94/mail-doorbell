@@ -484,7 +484,7 @@ export class Hub {
     if (arrived && waiter.kind === "ask") Object.assign(waiter, { count, size: bytes });
     for (const item of items) {
       item.busy = false;
-      if (arrived) this.dirty = true, this.#seen.set(item.message.i, Math.max(item.message.at, Date.now())), item.message = null;
+      if (arrived) this.dirty = true, this.#seen.set(item.message.i, item.message.hour * HOUR || Math.max(item.message.at, Date.now())), item.message = null;
     }
     if (arrived && last) this.#waiters = this.#waiters.filter((w) => w !== waiter);
     this.#keep();
@@ -544,7 +544,7 @@ export class Hub {
       moved = true;
     }
     if (!moved && !this.dirty) return;
-    // Between two computers an id goes when the last key that could open its message has gone, so it does not matter what the relay plays back.
+    // Between two computers an id goes when the key of its message has gone, so it does not matter what the relay plays back, or when.
     const { met } = this.seat, past = met ? met.hour * HOUR : Date.now() - DAY - HOUR, other = met?.peer.id;
     for (const list of [this.#seen, this.#peers]) for (const [id, at] of list) if ((Array.isArray(at) ? at[1] : at) < past && id !== other) list.delete(id);
     this.dirty = false;

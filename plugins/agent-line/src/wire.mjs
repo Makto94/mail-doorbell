@@ -165,10 +165,10 @@ class RelayWire {
       try { e = JSON.parse(line); } catch { return; }
       if (e?.event !== "message") return other(e);
       const raw = typeof e.message === "string" ? e.message : "";
-      const plain = this.code.unseal(Buffer.from(raw, "base64url"), "message", [this.now(), Date.now(), e.time * 1_000], RECORD_UNFOLDED);
+      const sealed = Buffer.from(raw, "base64url"), plain = this.code.unseal(sealed, "message", [this.now(), Date.now(), e.time * 1_000], RECORD_UNFOLDED);
       let record = plain === null ? null : undefined;
       if (plain) try { record = known(JSON.parse(plain)); } catch { /* not a record */ }
-      if (record) record.url = typeof e.attachment?.url === "string" ? e.attachment.url : "";
+      if (record) Object.assign(record, { url: typeof e.attachment?.url === "string" ? e.attachment.url : "", hour: sealed.readUInt32BE(0) });
       each(record, Number.isFinite(e.time) ? e.time : 0, raw);
     });
   }
