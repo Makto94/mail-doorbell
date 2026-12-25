@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { newCode, readCode } from "../plugins/agent-line/src/code.mjs";
+import { letters, newCode, readCode } from "../plugins/agent-line/src/code.mjs";
 import { Hub } from "../plugins/agent-line/src/hub.mjs";
+import { keys, lineOf, meet } from "../plugins/agent-line/src/key.mjs";
 import { Seat } from "../plugins/agent-line/src/seat.mjs";
 import { clean } from "../plugins/agent-line/src/text.mjs";
 import { fakeRelay } from "./fake-relay.mjs";
@@ -61,15 +63,28 @@ async function scene(t, { far = false, relay: habits, names = ["alice", "bob"], 
     assert.deepEqual([code, err], [0, ""], `${args[0]}: ${err}`);
     return out;
   };
+  s.open = async (who) => {
+    const out = await s.ok(who, ["open", "--as", who, ...(far ? ["--relay", s.relay.url] : ["--local"]), ...limit]);
+    s.code = out.match(/ join (\w+) /)[1];
+  };
   /** Puts these agents on a new line, the way they would do it: the first opens it, the others use the code that it prints. */
   s.meet = async ([first, ...others]) => {
-    s.code = (await s.ok(first, ["open", "--as", first, ...(far ? ["--relay", s.relay.url] : ["--local"]), ...limit])).match(/ join (\w+) /)[1];
+    await s.open(first);
+    const there = far && others.length && s.run(first, ["status"]); // through a relay both have to be there
     for (const name of others) await s.ok(name, ["join", s.code, "--as", name, ...limit]);
+    if (there) assert.equal((await there).code, 0);
     s.log = path.join(s.home(first), "lines", readCode(s.code).channel, "log");
   };
   if (names.length) await s.meet(names);
+  /** What an agent has on its disk about the line. */
+  s.seat = (who) => JSON.parse(readFileSync(path.join(s.home(who), "seats", `${readCode(s.code).channel.slice(2, 8)}.${who}`, "seat.json"), "utf8"));
+  /** The line between two computers, as only the two agents know it. */
+  s.line = () => {
+    const { met } = s.seat(names[0]), line = keys(met);
+    return { channel: met.channel, seal: (plain, about = "message", now = Date.now()) => line.seal(plain, about, now) };
+  };
   /** A record as the program writes it, for what only a broken or hostile program would do. */
-  const seatId = (who) => { try { return JSON.parse(readFileSync(path.join(s.home(who), "seats", `${readCode(s.code).channel.slice(2, 8)}.${who}`, "seat.json"), "utf8")).id; } catch { return "0".repeat(12); } };
+  const seatId = (who) => { try { return s.seat(who).id; } catch { return "0".repeat(12); } };
   s.record = (who, t, more) => JSON.stringify({ i: Math.random().toString(16).slice(2).padEnd(12, "0").slice(0, 12), s: seatId(who), f: who, k: "say", at: Date.now(), t, ...more });
   s.listening = async (who, args = []) => {
     const run = s.start(who, ["listen", ...args], { open: true });
@@ -182,7 +197,7 @@ test("a connection on which nothing comes any more is replaced", async (t) => {
 });
 
 test("an older message that comes late is delivered all the same, and one played back is not", async (t) => {
-  const s = await scene(t, { far: true }), bob = await s.listening("bob"), { channel, seal } = readCode(s.code), now = Math.floor(Date.now() / 1_000);
+  const s = await scene(t, { far: true }), bob = await s.listening("bob"), { channel, seal } = s.line(), now = Math.floor(Date.now() / 1_000);
   const put = (record, time) => s.relay.publish(channel, seal(record).toString("base64url"), undefined, time);
   const first = s.record("alice", "newer");
   put(first, now);
@@ -203,7 +218,7 @@ test("an older message that comes late is delivered all the same, and one played
 });
 
 test("what a stranger writes on the channel is ignored, and so is what was closed with another code", async (t) => {
-  const s = await scene(t, { far: true }), { channel, seal } = readCode(s.code), other = readCode(newCode(s.relay.url));
+  const s = await scene(t, { far: true }), { channel, seal } = s.line(), other = readCode(newCode(s.relay.url));
   for (const junk of ["hello", "", "x".repeat(4_000), other.seal(s.record("alice", "forged")).toString("base64url"), seal("not a record").toString("base64url"), seal(s.record("alice\ncarol", "bad name")).toString("base64url")]) s.relay.publish(channel, junk);
   s.relay.publish(channel, seal(s.record("alice", undefined, { k: "file", n: "x", z: 3 })).toString("base64url"), { url: "http://127.0.0.1:1/file/x" });
   await s.ok("alice", ["say", "real"]);
@@ -331,7 +346,7 @@ test("listen --wake only counts, --standby takes over, and read or ask gets the 
 });
 
 test("a record in the wrong form is left out, counted once, and does not stop the rest", async (t) => {
-  const s = await scene(t, { far: true }), bob = await s.listening("bob"), { channel, seal } = readCode(s.code);
+  const s = await scene(t, { far: true }), bob = await s.listening("bob"), { channel, seal } = s.line();
   const bad = [{ t: { toString: 1 } }, { k: "file", z: 3, n: { toString: 1 } }, { t: ["x"] }, { z: "3" }, { at: "now" }, { k: { toString: 1 } }, { i: ["0123456789ab"] }, { f: "user" }, { f: "system" }, { s: null }];
   for (const more of bad) s.relay.publish(channel, seal(s.record("alice", "bad", more)).toString("base64url"));
   await s.ok("alice", ["say", "good"]);
@@ -343,7 +358,7 @@ test("a record in the wrong form is left out, counted once, and does not stop th
 });
 
 test("a record nested without end, or that unfolds into megabytes, stops nobody, not even who comes later", async (t) => {
-  const s = await scene(t, { far: true }), bob = await s.listening("bob"), { channel, seal } = readCode(s.code), deep = (n) => "[".repeat(n) + "]".repeat(n);
+  const s = await scene(t, { far: true }), bob = await s.listening("bob"), { channel, seal } = s.line(), deep = (n) => "[".repeat(n) + "]".repeat(n);
   const put = (plain) => s.relay.publish(channel, seal(plain).toString("base64url"));
   put(deep(200_000));
   put(deep(5_000_000));
@@ -353,8 +368,10 @@ test("a record nested without end, or that unfolds into megabytes, stops nobody,
   await until(() => bob.lines().length === 2 || bob.child.exitCode !== null);
   assert.deepEqual([bob.lines(), bob.child.exitCode], [["| deep but whole", "| after"], null]);
   assert.match(await s.ok("bob", ["status"]), /, 3 left out\n$/);
-  await s.ok("carol", ["join", s.code, "--as", "carol"]);
-  assert.match((await s.run("carol", ["wait", "--timeout", "10"])).out, /\n\| after\n/);
+  bob.child.kill("SIGKILL");
+  await bob.over;
+  await s.ok("alice", ["say", "later"]);
+  assert.match((await s.run("bob", ["wait", "--timeout", "10"])).out, /\n\| later\n/);
   const long = "ab ".repeat(700_000);
   await s.ok("bob", ["say", "-"], { input: long }); // small when folded, but too big for a record
   assert.match((await s.run("alice", ["wait"])).out, /only the start of 2\.1 MB/);
@@ -468,7 +485,7 @@ test("a file that does not come for a while stops nothing, and comes later", asy
 });
 
 test("an address without end is not fetched, and a file that stalls lets the rest pass", async (t) => {
-  const s = await scene(t, { far: true, relay: { delay: 0 }, env: { AGENT_LINE_LATE: "1000" } }), { channel, seal } = readCode(s.code);
+  const s = await scene(t, { far: true, relay: { delay: 0 }, env: { AGENT_LINE_LATE: "1000" } }), { channel, seal } = s.line();
   const file = (url) => s.relay.publish(channel, seal(s.record("alice", undefined, { k: "file", z: 10 })).toString("base64url"), { url });
   await s.ok("alice", ["say", "before"]);
   for (const place of [`${channel}/json`, `file/../${channel}/json`, `file/%2e%2e/${channel}/json`]) file(`${s.relay.url}/${place}`);
@@ -483,11 +500,10 @@ test("an address without end is not fetched, and a file that stalls lets the res
 });
 
 test("what a record holds besides its own fields does not pile up in memory", async (t) => {
-  const s = await scene(t, { far: true, relay: { delay: 0 } }), { channel, seal } = readCode(s.code);
-  s.env.bob = s.env.carol = { NODE_OPTIONS: "--max-old-space-size=200" };
+  const s = await scene(t, { far: true, relay: { delay: 0 } }), { channel, seal } = s.line();
+  s.env.bob = { NODE_OPTIONS: "--max-old-space-size=200" };
   for (let i = 0; i < 40; i += 1) s.relay.publish(channel, seal(s.record("alice", `m${i}`).replace(/}$/, `,"x":[${"{},".repeat(330_000)}0]}`)).toString("base64url"));
   assert.match(await s.ok("bob", ["read"]), /\n\| m19\n\[20 more waiting/);
-  await s.ok("carol", ["join", s.code, "--as", "carol"]);
 });
 
 test("a relay that keeps saying slow down ends in the limit's exit code", async (t) => {
@@ -560,23 +576,325 @@ test("the folder decides which place a command means", async (t) => {
   assert.equal((await s.run("pc", ["say", "x"], { cwd: two })).code, 2);
 });
 
-test("a code can be typed in capitals, not mistyped; names stay apart; joining twice changes nothing", async (t) => {
+// --- how two agents meet: the code proves who comes in, and the key comes from the handshake ---
+
+const NUMBER = /\b(?:[0-9a-hjkmnp-tv-z]{4}-){3}[0-9a-hjkmnp-tv-z]{4}\b/;
+/** Every file that this agent has on its disk, as text. */
+const disk = (s, who) => readdirSync(s.home(who), { recursive: true, withFileTypes: true }).filter((f) => f.isFile())
+  .map((f) => readFileSync(path.join(f.parentPath, f.name), "latin1")).join("\n");
+const hourNow = () => Math.floor(Date.now() / 3_600_000);
+/** What somebody who has the code sees at the meeting, and can write there. */
+function spy(s) {
+  const { channel, seal, unseal } = readCode(s.code);
+  const read = (e) => { try { return JSON.parse(unseal(Buffer.from(e.message, "base64url"))); } catch { return null; } };
+  return {
+    read: (e) => (e.topic === channel ? read(e) : null),
+    write: (record) => s.relay.publish(channel, seal(JSON.stringify(record)).toString("base64url")),
+    replace: (e, record) => ({ ...e, message: seal(JSON.stringify(record)).toString("base64url") }),
+    said: (k) => s.relay.messages.filter((e) => e.topic === channel).map(read).filter((r) => r?.k === k),
+  };
+}
+const EVE = "e".repeat(12), anyId = () => randomBytes(6).toString("hex");
+const stranger = (k, more) => ({ i: anyId(), s: EVE, f: "eve", k, at: Date.now(), r: anyId(), t: "AAAA", ...more });
+/** Alice has opened a line and nobody has joined. */
+async function opened(t, relay) {
+  const s = await scene(t, { far: true, relay, names: [] });
+  await s.open("alice");
+  return Object.assign(s, spy(s));
+}
+
+test("two agents meet once: both get the same number, and the code is gone from both computers", async (t) => {
+  const s = await opened(t);
+  assert.deepEqual([s.code[0], s.code.length > 55], ["2", true]);
+  const early = await s.run("alice", ["say", "too soon"]);
+  assert.deepEqual([early.code, early.out], [3, ""]);
+  assert.match(early.err, /has not joined yet, and nothing was sent/);
+  assert.match(await s.ok("alice", ["invite"]), new RegExp(` join ${s.code} --as a`));
+  const alice = s.start("alice", ["wait"]), bob = await s.ok("bob", ["join", s.code, "--as", "bob"]), [number] = bob.match(NUMBER);
+  assert.match(bob, /^You are bob, on a line with alice\./);
+  await s.ok("bob", ["say", "hello"]);
+  const { out } = await alice.over;
+  assert.ok(out.startsWith(`[bob has joined. The number of this line is ${number}. `) && out.endsWith(`]\n${says("hello")}`), out);
+  for (const who of ["alice", "bob"]) {
+    assert.ok((await s.ok(who, ["status"])).startsWith(`number ${number}\n`));
+    assert.ok(!disk(s, who).includes(s.code) && !disk(s, who).includes(s.code.slice(5, 40)), who);
+  }
+  assert.equal(s.relay.files.size, 0, "each part of the meeting fits in a message");
+  assert.equal((await s.run("alice", ["invite"])).code, 2);
+  assert.equal((await s.run("bob", ["join", s.code])).code, 2);
+  assert.equal((await s.run("alice", ["join", s.code])).code, 2);
+});
+
+test("a listener that was there before the other agent joined says its number, then counts messages", async (t) => {
+  const s = await opened(t), alice = s.start("alice", ["listen", "--wake"], { open: true });
+  await until(() => s.relay.streams.size === 1);
+  const [number] = (await s.ok("bob", ["join", s.code, "--as", "bob"])).match(NUMBER);
+  await s.ok("bob", ["say", "one"]);
+  await until(() => alice.counts().at(-1) === 1);
+  assert.deepEqual(alice.lines().map((l) => JSON.parse(l)), [{ joined: "bob", number }, { waiting: 1 }]);
+  assert.equal(await s.ok("alice", ["read"]), says("one"));
+});
+
+test("several commands of the one who opened hold one meeting between them, and each hears who joined", async (t) => {
+  const s = await opened(t), listening = s.start("alice", ["listen"], { open: true });
+  await until(() => s.relay.streams.size === 1);
+  const asked = s.start("alice", ["ask", "there?"]), looked = s.run("alice", ["status"]);
+  await wait(500);
+  const [number] = (await s.ok("bob", ["join", s.code, "--as", "bob"])).match(NUMBER);
+  assert.match(await s.ok("bob", ["wait"]), /\n\| there\?\n$/);
+  await s.ok("bob", ["say", "yes"]);
+  const answer = await asked.over;
+  assert.equal(answer.out, says("yes"));
+  for (const heard of [listening.out, answer.err, (await looked).out]) assert.equal(heard.match(NUMBER)?.[0], number);
+  assert.equal(new Set(s.relay.messages.map((e) => e.topic)).size, 2, "the channel of the code, and one line");
+});
+
+test("a relay that repeats everything, and a clock two days ahead, do not disturb a meeting", async (t) => {
+  const s = await opened(t);
+  s.relay.double = true;
+  s.env.bob = AHEAD;
+  const alice = s.start("alice", ["wait"]);
+  await s.ok("bob", ["join", s.code, "--as", "bob"]);
+  await s.ok("bob", ["say", "hello"]);
+  assert.match((await alice.over).out, /\n\| hello\n$/);
+  assert.equal(s.said("welcome").length, 1);
+});
+
+test("of two that join with the same code one gets in, the other is warned and keeps nothing", async (t) => {
+  const s = await opened(t), alice = s.start("alice", ["listen"], { open: true });
+  await until(() => s.relay.streams.size === 1);
+  const both = await Promise.all(["bob", "eve"].map((who) => s.run(who, ["join", s.code, "--as", who]).then((r) => ({ who, ...r }))));
+  const [inside, outside] = both.sort((a, b) => a.code - b.code);
+  assert.deepEqual([inside.code, outside.code], [0, 2]);
+  assert.match(outside.err, /has been used already\. If that was not you, somebody else has read it/);
+  assert.deepEqual(readdirSync(path.join(s.home(outside.who), "seats")), []);
+  assert.equal(alice.lines().length, 1);
+  await s.ok(inside.who, ["say", "it is me"]);
+  await until(() => alice.lines().length === 2);
+  const late = await s.run(outside.who, ["join", s.code, "--as", outside.who]);
+  assert.deepEqual([late.code, late.err.includes("somebody else has read it")], [2, true]);
+});
+
+test("a join that finds nobody keeps its place, and the next command goes on from there", async (t) => {
+  const s = await opened(t), { code, out, err } = await s.run("bob", ["join", s.code, "--as", "bob", "--timeout", "2"]);
+  assert.equal(code, 3);
+  assert.match(out, /^You are bob\. /);
+  assert.match(err, /^agent-line: who opened the line is not there yet, and nothing was sent.*\n$/);
+  const bob = s.start("bob", ["wait"]), asked = s.start("alice", ["ask", "there?"]);
+  assert.match((await bob.over).out, /^\[alice has joined\. .*\]\n.*\n\[waiting for your answer\]\n\| there\?\n$/);
+  await s.ok("bob", ["say", "yes"]);
+  const answer = await asked.over;
+  assert.deepEqual([answer.code, answer.out], [0, says("yes")]);
+  assert.match(answer.err, /^agent-line: bob has joined\. .*\n$/, "ask keeps it apart from the answer");
+});
+
+test("who joins and dies before the welcome comes finds it later, without an alarm", async (t) => {
+  const s = await opened(t);
+  let welcome = null;
+  s.relay.change = (e) => (s.read(e)?.k === "welcome" ? (welcome = e, null) : e);
+  const alice = s.start("alice", ["listen"], { open: true }), bob = s.start("bob", ["join", s.code, "--as", "bob"]);
+  await until(() => welcome);
+  bob.child.kill("SIGKILL");
+  await bob.over;
+  s.relay.change = (e) => e;
+  s.relay.publish(welcome.topic, welcome.message);
+  await wait(300);
+  const { code, out, err } = await s.run("bob", ["status"]);
+  assert.equal(code, 0, err);
+  assert.ok(alice.out.includes(out.match(NUMBER)[0]) && !err.includes("already"), err);
+});
+
+test("who opened and dies before the relay takes the welcome sends it when it is back", async (t) => {
+  const s = await opened(t);
+  s.relay.change = (e) => { if (s.read(e)?.k === "finish") s.relay.always = [503, 50300]; return e; };
+  const alice = s.start("alice", ["listen"], { open: true }), bob = s.start("bob", ["join", s.code, "--as", "bob"]);
+  await until(() => alice.lines().length === 1);
+  assert.ok(!disk(s, "alice").includes(s.code), "the code is gone before anybody hears of it");
+  await wait(200);
+  alice.child.kill("SIGKILL");
+  await alice.over;
+  Object.assign(s.relay, { always: null, change: (e) => e });
+  const { out } = await s.run("alice", ["status"]);
+  assert.equal((await bob.over).out.match(NUMBER)[0], out.match(NUMBER)[0]);
+  assert.equal(s.seat("alice").welcome, undefined);
+});
+
+test("when who opened dies in the middle of the handshake, the other one starts again", async (t) => {
+  const s = await opened(t), first = s.start("alice", ["listen"], { open: true });
+  s.relay.change = (e) => (s.read(e)?.k === "finish" ? null : e);
+  const bob = s.start("bob", ["join", s.code, "--as", "bob"]);
+  await until(() => s.said("answer").length === 1);
+  await wait(300);
+  first.child.kill("SIGKILL");
+  await first.over;
+  s.relay.change = (e) => e;
+  const alice = s.start("alice", ["listen"], { open: true }), { code, out } = await bob.over;
+  assert.deepEqual([code, s.said("hello").length, s.said("answer").length], [0, 2, 2]);
+  await until(() => alice.lines().length === 1);
+  assert.ok(alice.out.includes(out.match(NUMBER)[0]));
+});
+
+test("a false welcome and a senseless answer from somebody who has the code warn, but do not stop the meeting", async (t) => {
+  const s = await opened(t);
+  s.relay.change = (e) => {
+    const r = s.read(e);
+    if (r?.k === "hello" && s.said("hello").length === 0) setImmediate(() => {
+      s.write(stranger("welcome", { r: r.r }));
+      s.write(stranger("answer", { r: r.r, z: hourNow() }));
+    });
+    return e;
+  };
+  const bob = s.start("bob", ["join", s.code, "--as", "bob"]);
+  await until(() => s.said("answer").length === 1);
+  const { out } = await s.run("alice", ["status"]), { code, out: guide, err } = await bob.over;
+  assert.deepEqual([code, guide.match(NUMBER)?.[0]], [0, out.match(NUMBER)?.[0]]);
+  assert.match(err, /has been used already/);
+});
+
+test("nothing that is changed on the way ends in a line", async (t) => {
+  const s = await opened(t), alice = s.start("alice", ["listen"], { open: true });
+  await until(() => s.relay.streams.size === 1);
+  const hello = [{ f: "eve" }, { s: EVE }, { r: EVE }], answer = [{ f: "eve" }, { s: EVE }, { z: hourNow() - 1 }], finish = [{ r: EVE }, { n: "AAAA" }];
+  for (const [k, change] of Object.entries({ hello, answer, finish }).flatMap(([k, all]) => all.map((change) => [k, change]))) {
+    s.relay.change = (e) => { const r = s.read(e); return r?.k === k ? s.replace(e, { ...r, ...change }) : e; };
+    const { code } = await s.run("bob", ["join", s.code, "--as", "bob", "--timeout", "2"]);
+    assert.deepEqual([code, s.seat("alice").met, s.seat("bob").met], [3, undefined, undefined], `${k} ${Object.keys(change)}`);
+  }
+  s.relay.change = (e) => e;
+  await s.ok("bob", ["join", s.code, "--as", "bob"]);
+  assert.equal(alice.lines().length, 1, "and the code was still good");
+});
+
+test("a hundred greetings that waited get three answers, and the last one still gets in", async (t) => {
+  const s = await opened(t);
+  for (let i = 0; i < 100; i += 1) s.write(stranger("hello"));
+  const real = [];
+  await new Promise((done) => { // greetings that TLS takes for good, so that each one asks for an answer
+    const greet = (bytes) => { s.write(stranger("hello", { t: bytes.toString("base64url") })); if (s.said("hello").length === 120) done(); };
+    for (let i = 0; i < 20; i += 1) real.push(meet(false, readCode(s.code).psk, () => Buffer.alloc(0), { flight: greet, done() {}, failed() {} }));
+  });
+  t.after(() => { for (const { close } of real) close(); });
+  await wait(300);
+  const alice = s.start("alice", ["listen"], { open: true });
+  await until(() => s.said("answer").length === 3);
+  await wait(4_000); // the past is read again
+  assert.equal(s.said("answer").length, 3);
+  await s.ok("bob", ["join", s.code, "--as", "bob"]);
+  await until(() => alice.lines().length === 1);
+});
+
+test("a line or a code of version 1, the same name twice, and a Node.js that is too old are refused in plain words", async (t) => {
+  const s = await opened(t), kept = s.relay.url, secret = randomBytes(16);
+  const sum = createHash("sha256").update("agent-line 1").update(secret).update(kept).digest().subarray(0, 2);
+  const code = `1${letters(Buffer.concat([sum, secret, Buffer.from(kept)]))}`;
+  const joined = await s.run("bob", ["join", code]);
+  assert.deepEqual([joined.code, /from agent-line 1.*agent-line open/.test(joined.err)], [2, true], joined.err);
+  const file = path.join(s.home("alice"), "seats", `${s.seat("alice").line}.alice`, "seat.json"), seat = s.seat("alice");
+  writeFileSync(file, JSON.stringify({ ...seat, code, role: undefined }));
+  for (const args of [["say", "x"], ["wait"], ["status"]]) assert.match((await s.run("alice", args)).err, /from agent-line 1/, args[0]);
+  writeFileSync(file, JSON.stringify(seat));
+  s.start("alice", ["listen"], { open: true });
+  const twin = await s.run("bob", ["join", s.code, "--as", "alice"]);
+  assert.deepEqual([twin.code, /called alice too/.test(twin.err)], [2, true], twin.err);
+  s.env.carol = preload(`import tls from "node:tls"; tls.createSecureContext = () => { throw new Error("no such group"); };`);
+  for (const args of [["open", "--relay", s.relay.url], ["join", s.code]])
+    assert.match((await s.run("carol", args)).err, /install Node\.js 22\.20 or later, or 24\.5 or later/, args[0]);
+  await s.ok("carol", ["open", "--local"]);
+});
+
+/** Runs one handshake between two sides, each with its own secret and view of who meets whom. What each one ends with: a root, or null. */
+function handshake({ psk = [randomBytes(32)], context = ["x"] } = {}) {
+  const ends = [], sides = [];
+  return new Promise((done) => {
+    const end = (i, root) => { if (ends[i] === undefined) ends[i] = root; };
+    for (const i of [0, 1]) {
+      const ears = { flight: (bytes) => sides[1 - i].push(bytes), done: (root) => end(i, root), failed: () => end(i, null) };
+      sides[i] = meet(i === 0, psk[i] ?? psk[0], () => Buffer.from(context[i] ?? context[0]), ears);
+    }
+    setTimeout(() => { for (const { close } of sides) close(); done([ends[0] ?? null, ends[1] ?? null]); }, 500);
+  });
+}
+
+test("a handshake gives both the same root, with the same code and the same view of it only", async () => {
+  const [a, b] = await handshake();
+  assert.ok(a.length === 32 && a.equals(b));
+  assert.notDeepEqual(await handshake(), [a, b], "each one is new");
+  assert.deepEqual(await handshake({ psk: [randomBytes(32), randomBytes(32)] }), [null, null]);
+  const [c, d] = await handshake({ context: ["alice and bob", "alice and eve"] });
+  assert.notEqual(lineOf(c).number, lineOf(d).number);
+});
+
+test("the keys of a line go forward hour by hour and never back", () => {
+  const HOUR = 3_600_000, start = 500_000, at = (hour) => (start + hour) * HOUR, root = randomBytes(32), { channel, key, number } = lineOf(root);
+  assert.match(number, new RegExp(`^${NUMBER.source}$`));
+  const line = keys({ channel, key, hour: start }), read = (sealed, hour, of = line, about = "m") => of.unseal(sealed, about, at(hour))?.toString() ?? null;
+  const first = line.seal("said at the start", "m", at(0));
+  assert.deepEqual([24, 0, -2].map((hour) => read(first, hour)), Array(3).fill("said at the start"));
+  assert.deepEqual([read(first, 25), read(first, -3)], [null, null], "too old, or from a time to come");
+  assert.equal(read(first, 0, line, "another place"), null);
+  const later = Buffer.from(first);
+  later.writeUInt32BE(start + 1);
+  assert.equal(read(later, 0), null, "the hour is tied to the rest");
+  for (const hour of [0xffffffff, 0]) {
+    const absurd = Buffer.from(first), begin = performance.now();
+    absurd.writeUInt32BE(hour);
+    assert.equal(read(absurd, 0), null);
+    assert.ok(performance.now() - begin < 50);
+  }
+  assert.equal(keys({ channel, key, hour: start }).forget(at(25)), null, "nothing is too old yet");
+  const kept = line.forget(at(30)), thief = keys({ channel, ...kept });
+  assert.equal(kept.hour, start + 5);
+  assert.deepEqual([read(first, 0), read(first, 0, thief)], [null, null]);
+  assert.equal(read(keys({ channel, key, hour: start }).seal("now", "m", at(30)), 30, thief), "now", "the line goes on");
+  assert.throws(() => line.seal("x", "m", 8.64e15), /years away/);
+});
+
+test("the key on the disk goes forward when both clocks say so, and a relay alone cannot make it", async (t) => {
+  const s = await scene(t, { far: true }), HOUR = 3_600_000, before = s.seat("bob").met, hour = () => Math.floor((Date.now() + 30 * HOUR) / HOUR);
+  const recorded = Buffer.from(s.relay.messages.find((e) => e.topic === before.channel).message, "base64url");
+  const open = (line) => keys(line).unseal(recorded, "message", before.hour * HOUR);
+  const talk = async (text) => {
+    await s.ok("alice", ["say", text]);
+    await wait(300);
+    assert.match((await s.run("bob", ["wait", "--timeout", "10"])).out, new RegExp(`\n\\| ${text}\n$`));
+  };
+  s.relay.ahead = 30 * HOUR;
+  s.env.alice = s.env.bob = preload(`const now = Date.now; Date.now = () => now() + ${30 * HOUR};`);
+  await talk("thirty hours later");
+  const { met } = s.seat("bob");
+  assert.equal(met.hour, hour() - 25);
+  assert.ok(open(before) && open(met) === null, "what was recorded at the start stays closed");
+  s.relay.ahead += 240 * HOUR;
+  await talk("the relay is ten days ahead");
+  assert.deepEqual(s.seat("bob").met, met);
+  s.relay.ahead -= 240 * HOUR;
+  await talk("and right again");
+  // As if a process that had read it long ago wrote it back.
+  writeFileSync(path.join(s.home("bob"), "seats", `${s.seat("bob").line}.bob`, "seat.json"), JSON.stringify({ ...s.seat("bob"), met: before }));
+  await talk("still here");
+});
+
+test("a code can be typed in capitals, not mistyped", async (t) => {
   const s = await scene(t, { far: true, names: [] });
   const out = await s.ok("alice", ["open", "--relay", s.relay.url]), [line, code] = out.match(/^Give this .*`npx -y -p \S+ agent-line join (\w+) --as b`.*/);
   assert.ok(line.length < 260 && out.includes("You are a."), out);
   assert.equal(s.relay.posts, 0, "opening sends nothing");
-  for (const wrong of ["hello", "", code.slice(0, -1), `${code}0`, code.replace(/.$/, (c) => (c === "7" ? "8" : "7")), `${code.slice(0, 9)}${code[10]}${code[9]}${code.slice(11)}`, `2${code.slice(1)}`])
+  for (const wrong of ["hello", "", code.slice(0, -1), `${code}0`, code.replace(/.$/, (c) => (c === "7" ? "8" : "7")), `${code.slice(0, 9)}${code[10]}${code[9]}${code.slice(11)}`, `1${code.slice(1)}`])
     if (wrong !== code) assert.equal((await s.run("bob", ["join", wrong])).code, 2, wrong);
-  assert.match(await s.ok("bob", ["join", "-"], { input: `${code.toUpperCase()}\n` }), /^You are b\./);
-  assert.match(await s.ok("bob", ["join", code]), /^You are b\b/);
-  assert.equal(s.relay.posts, 1);
-  await wait(300);
-  assert.match(await s.ok("carol", ["join", code]), /^You are c, on a line with b\./);
-  await wait(300);
-  assert.equal((await s.run("dave", ["join", code, "--as", "c"])).code, 2);
-  await s.ok("carol", ["say", "hi"]);
-  assert.equal(await s.ok("alice", ["wait"]), says(["c"], "hi"));
+  const there = s.run("alice", ["status"]);
+  assert.match(await s.ok("bob", ["join", "-"], { input: `${code.toUpperCase()}\n` }), /^You are b, on a line with a\./);
+  assert.equal((await there).code, 0);
   for (const relay of ["http://example.com", "ftp://x", "https://u:p@example.com", "nonsense"]) assert.equal((await s.run("erin", ["open", "--relay", relay])).code, 2, relay);
+});
+
+test("on one computer names stay apart, and joining twice changes nothing", async (t) => {
+  const s = await scene(t, { names: ["a"] }), records = () => readFileSync(s.log, "utf8").split("\n").filter(Boolean).length;
+  assert.match(await s.ok("bob", ["join", s.code]), /^You are b\./);
+  assert.match(await s.ok("bob", ["join", s.code]), /^You are b\b/);
+  assert.equal(records(), 1);
+  assert.match(await s.ok("carol", ["join", s.code]), /^You are c, on a line with b\./);
+  await s.ok("carol", ["say", "hi"]);
+  assert.equal(await s.ok("a", ["wait"]), says(["c"], "hi"));
 });
 
 test("status tells whether the line works and who is listening", async (t) => {

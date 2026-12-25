@@ -1,4 +1,8 @@
-// A seat is one agent's place on one line: its name, the code of the line, how far it has read. Everything lives in ~/.agent-line.
+// A seat is one agent's place on one line: its name, what opens the line, how far it has read. Everything lives in ~/.agent-line.
+//
+// On one computer that is a `code`. Between two the seat also has a `role`, "open" or "join", and the code is good for one meeting. The
+// write that ends it puts `met` in the code's place: relay, channel, key and its hour, number, `peer`. Before that, who joins keeps in
+// `pending` the lines that may come of it; after it, who opened keeps in `welcome` what the other one has not been told yet.
 
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -50,6 +54,24 @@ export class Seat {
   get folder() { return path.join(home(), "seats", `${this.line}.${this.name}`); }
   drop() { rmSync(this.folder, { recursive: true, force: true, maxRetries: 5 }); }
   store() { save(path.join(this.folder, "seat.json"), JSON.stringify(this)); }
+  /** Between two computers, and the other agent has not been met. */
+  get isAlone() { return this.role !== undefined && !this.met; }
+
+  /** Takes what is on the disk now, which another process may have written. False when this place has been left. */
+  refresh() {
+    const now = load(path.join(this.folder, "seat.json"));
+    if (!now) return false;
+    for (const field of Object.keys(this)) delete this[field];
+    Object.assign(this, now);
+    return true;
+  }
+  /** Changes these fields on the disk and leaves the others as they are there. False when this place has been left. */
+  update(change) {
+    if (!this.refresh()) return false;
+    Object.assign(this, change);
+    this.store();
+    return true;
+  }
 
   /** How far this seat has read (`cursor`), when each message of the last day was written (by id), and who else is there (by id: name, last heard). */
   get progress() { return { cursor: null, seen: {}, peers: {}, ...load(path.join(this.folder, "read.json")) }; }

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOCALLY, newCode, readCode, relayOf } from "./code.mjs";
-import { dial, downFail, Hub, newRecord, sayAll, valid, wait } from "./hub.mjs";
+import { checkNode, dial, downFail, Hub, newRecord, sayAll, valid, wait, wireOf } from "./hub.mjs";
 import { checkName, DOWN, Fail, findSeat, home, HOUR, newId, NO_ANSWER, Seat, seats, USAGE } from "./seat.mjs";
 import { clean, HEAD, LONG, render, size } from "./text.mjs";
 import { byLine, openWire } from "./wire.mjs";
@@ -12,15 +12,15 @@ import { byLine, openWire } from "./wire.mjs";
 const HELP = `agent-line: a direct line between two agents, on two computers or in two shells of one
 
   agent-line open                  make a line; prints what to give to the other agent
-  agent-line join <code>           get on it
+  agent-line join <code>           get on it; a code between two computers works once
   agent-line ask <text>            send, wait for the next message, print it
   agent-line say <text>            send
   agent-line wait                  print what has arrived, or the first message that comes, and exit
   agent-line read                  print what has arrived, without waiting
   agent-line listen                keep printing messages, one line each
   agent-line file <path> [text]    send a file; the other gets the path of its copy
-  agent-line status                is the line up, how long does it take, who is listening (costs a message)
-  agent-line invite                print again what to give to the other agent
+  agent-line status                the line's number, is it up, how long does it take, who is listening (costs a message)
+  agent-line invite                print again what to give to the other agent, if it has not joined yet
   agent-line leave                 forget this folder's line
 
 <text> and <code> can be - to read them from stdin. Put -- before a text that looks like an option.
@@ -29,7 +29,7 @@ A line that starts with "| ", and what follows it, was written by the other agen
 
 everywhere
   --as <name>, --line <line>   which place, when this folder has more than one, or none
-  --timeout <seconds>          ask waits 110 by default, wait and listen for ever; 0 is for ever
+  --timeout <seconds>          ask and join wait 110 by default, wait and listen for ever; 0 is for ever
 
 open, join
   --as <name>      your name on the line; "a" opens it, "b" joins, and so on
@@ -85,6 +85,17 @@ async function readText(words) {
   return text.toWellFormed();
 }
 
+/** What a command says that has waited, or cannot, because the two have not met. */
+const absent = ({ role }) => new Fail(NO_ANSWER, `${role === "open" ? "the other agent has not joined yet" : "who opened the line is not there yet"}, `
+  + "and nothing was sent. Both have to be there once at the same time, for a second: agent-line wait sees to it");
+/** The same if that is why, or this error. */
+function late(seat, error) { seat.refresh(); return seat.isAlone ? absent(seat) : error; }
+/** What the number is for. Said on the line it would prove nothing: whoever sits in between could change it on the way. */
+const compare = (number) => `The number of this line is ${number}. Show it to your user: the two people compare it by voice or in another chat, `
+  + "not on this line and not in the message that had the code. If theirs is another one, somebody is in between: agent-line leave";
+const sayJoined = (name, number) => { if (number) err(`${name} has joined. ${compare(number)}`); };
+const printJoined = (name, number) => { if (number) print(`[${name} has joined. ${compare(number)}]`); };
+
 const seatOf = (o) => findSeat({ line: o.line, as: o.as ?? process.env.AGENT_LINE_AS });
 /** Rejects when the time is up. Nothing else needs to be undone: what was not delivered stays on the line. */
 function deadline(seconds, why) {
@@ -94,7 +105,7 @@ function deadline(seconds, why) {
 
 /** Sends one record: through the process that holds the line, when there is one, or with a connection of its own. */
 async function tell(seat, record, body, failed) {
-  const wire = openWire(readCode(seat.code)), link = !wire.local && !body && await dial(seat);
+  const wire = wireOf(seat), link = !wire.local && !body && await dial(seat);
   if (link) {
     const sent = await new Promise((done, fail) => {
       link.on = (m) => { if (m.sent) done(m); if (m.trying) failed(new Fail(...m.trying)); if (m.fail) fail(new Fail(...m.fail)); };
@@ -112,6 +123,7 @@ const unsure = (why) => (why ? new Fail(why.code, `not sent: ${why.message}`) : 
 const showExpiry = (expires) => expires && print(`[too long for one message: the relay keeps it only until ${new Date(expires * 1_000).toISOString().slice(11, 16)} UTC]`);
 
 async function send(seat, record, body) {
+  if (seat.isAlone) throw absent(seat);
   const seconds = 30 + (body?.length ?? 0) / 50_000;
   let why, expires;
   seat.spend(record.i);
@@ -148,6 +160,7 @@ async function receive(seat, { kind, record, give, notice, joined, standby, stat
           if (m.sent) state.sent = true, showExpiry(m.expires);
           if (m.trying) state.why = new Fail(...m.trying);
           if (m.waiting !== undefined) notice?.(m.waiting);
+          if (m.joined) joined?.(...m.joined);
           if (m.armed) state.sent = state.armed = true;
           if (m.fail && !standby) fail(new Fail(...m.fail));
           if (m.messages) busy = hand(m.messages, m.last, m.more).then(() => link.post({ ack: m.id })).then(() => { if (over) done(); }, fail);
@@ -177,6 +190,35 @@ async function receive(seat, { kind, record, give, notice, joined, standby, stat
   }
 }
 
+/** Waits until the two agents have `met`, or makes a `ping`, through the process that holds the line or by holding it for that long. */
+async function through(seat, what, ears = {}) {
+  for (;;) {
+    const link = await dial(seat);
+    if (link) {
+      const answer = await new Promise((done, fail) => {
+        link.on = (m) => { if (m.fail) fail(new Fail(...m.fail)); else if (!m.joined) done(m.pong ?? m.met); };
+        link.socket.on("close", () => done(null));
+        link.post({ [what]: true });
+      });
+      link.socket.destroy();
+      if (answer) return answer;
+      continue;
+    }
+    let broken;
+    const failure = new Promise((_, fail) => { broken = fail; }), hub = new Hub(seat, { ...ears, failed: (e) => broken(e) });
+    if (!await hub.open()) { await wait(50); continue; }
+    hub.start();
+    try { return await Promise.race([failure, what === "ping" ? hub.ping() : hub.met]); } finally { await hub.close(); }
+  }
+}
+
+/** Meets the other agent, if that has not happened yet. Commands that do not wait for messages give it a few seconds. */
+async function meetFirst(seat, seconds = 10, joined = sayJoined) {
+  if (!seat.isAlone) return;
+  await Promise.race([through(seat, "met", { log: err, joined }), deadline(seconds, () => absent(seat))]);
+  seat.refresh();
+}
+
 /** Prints messages for an agent to read: the warning above the first of them, and what is left for next time below. */
 function shower() {
   let isFirst = true;
@@ -189,11 +231,12 @@ function shower() {
 
 async function ask(o, words) {
   const seat = seatOf(o), record = newRecord(seat, "ask", { t: await readText(words) }), state = {}, seconds = Number(o.timeout ?? 110);
+  const answerLater = new Fail(NO_ANSWER, `no answer in ${seconds} s; when it comes, your next command prints it`);
   seat.spend(record.i);
   try {
     await Promise.race([
-      receive(seat, { kind: "ask", record, give: shower(), state }),
-      deadline(seconds, () => (state.sent ? new Fail(NO_ANSWER, `no answer in ${seconds} s; when it comes, your next command prints it`) : unsure(state.why))),
+      receive(seat, { kind: "ask", record, give: shower(), state, joined: sayJoined }),
+      deadline(seconds, () => (state.sent ? answerLater : late(seat, unsure(state.why)))),
     ]);
   } catch (error) {
     if (!state.sent) seat.refund(record.i);
@@ -218,12 +261,14 @@ async function file(o, [name, ...words]) {
 
 async function waitFor(o) {
   const seat = seatOf(o), seconds = Number(o.timeout ?? 0);
-  await Promise.race([receive(seat, { kind: "wait", give: shower() }), deadline(seconds, () => new Fail(NO_ANSWER, `nothing in ${seconds} s`))]);
+  const over = deadline(seconds, () => late(seat, new Fail(NO_ANSWER, `nothing in ${seconds} s`)));
+  await Promise.race([receive(seat, { kind: "wait", give: shower(), joined: printJoined }), over]);
 }
 
 async function read(o) {
   const seat = seatOf(o), show = shower();
   let isEmpty = true;
+  await meetFirst(seat);
   await Promise.race([
     receive(seat, { kind: "read", give: (messages, more) => { isEmpty = false; return show(messages, more); } }),
     deadline(Number(o.timeout ?? 60), () => new Fail(DOWN, "the line does not answer")),
@@ -235,8 +280,8 @@ async function listen(o) {
   const seat = seatOf(o), seconds = Number(o.timeout ?? 0), over = deadline(seconds, () => new Fail(0, ""));
   if (o.wake) {
     process.stdin.on("end", () => process.exit(0)).resume();
-    const tell = (what) => { print(JSON.stringify(what)); };
-    return Promise.race([receive(seat, { kind: "watch", notice: (waiting) => tell({ waiting }), joined: (joined) => tell({ joined }), standby: o.standby }), over]);
+    const tell = (what) => { print(JSON.stringify(what)); }, joined = (name, number) => tell({ joined: name, number });
+    return Promise.race([receive(seat, { kind: "watch", notice: (waiting) => tell({ waiting }), joined, standby: o.standby }), over]);
   }
   let times = [];
   const give = async (messages) => { // each time may wake somebody: the same brake as for sending, so the other side cannot keep them awake
@@ -250,28 +295,15 @@ async function listen(o) {
     times.push(Date.now());
     await print(messages.map((m) => render(m, true)).join("\n"));
   };
-  await Promise.race([receive(seat, { kind: "listen", give, standby: o.standby }), over]);
+  await Promise.race([receive(seat, { kind: "listen", give, joined: printJoined, standby: o.standby }), over]);
 }
 
 async function status(o) {
   const seat = seatOf(o);
-  const look = async () => {
-    for (;;) {
-      const link = await dial(seat);
-      if (link) {
-        const answer = await new Promise((done, fail) => { link.on = (m) => (m.fail ? fail(new Fail(...m.fail)) : done(m.pong)); link.socket.on("close", () => done(null)); link.post({ ping: true }); });
-        link.socket.destroy();
-        if (answer) return answer;
-        continue;
-      }
-      let broken;
-      const failure = new Promise((_, fail) => { broken = fail; }), hub = new Hub(seat, { failed: (e) => broken(e) });
-      if (!await hub.open()) { await wait(50); continue; }
-      hub.start();
-      try { return await Promise.race([failure, hub.ping()]); } finally { await hub.close(); }
-    }
-  };
-  const { heard, silent, waiting, dropped } = await Promise.race([look(), deadline(Number(o.timeout ?? 30), () => new Fail(DOWN, "the line does not answer"))]);
+  await meetFirst(seat);
+  if (seat.met) await print(`number ${seat.met.number}`);
+  const patience = deadline(Number(o.timeout ?? 30), () => new Fail(DOWN, "the line does not answer"));
+  const { heard, silent, waiting, dropped } = await Promise.race([through(seat, "ping"), patience]);
   const mine = heard.findIndex(([name]) => name === null);
   if (mine > 0) heard.unshift(...heard.splice(mine, 1));
   const parts = heard.map(([name, ms]) => (name ? `${name} is listening (${Math.round(ms)} ms)` : `ok ${Math.round(ms)} ms`));
@@ -297,15 +329,15 @@ function settle() {
   return installed ? "agent-line" : home() === path.join(homedir(), ".agent-line") ? "~/.agent-line/al" : slash(al);
 }
 
-/** Puts this folder on a line. Another line that the same name had here is over. */
-function sit(code, name, o) {
+/** Puts this folder on a line. Another line that the same name had here is over. `role` is for lines between two computers. */
+function sit(code, name, o, role) {
   const here = process.cwd(), line = readCode(code).channel.slice(2, 8), all = seats();
-  const seat = new Seat({ line, name, code, id: newId(), key: newId(16), dirs: [], limit: 60, ...all.find((s) => s.line === line && s.name === name) });
+  const seat = new Seat({ line, name, code, id: newId(), key: newId(16), dirs: [], limit: 60, role, ...all.find((s) => s.line === line && s.name === name) });
   if (o.limit !== undefined) seat.limit = Number(o.limit);
   seat.dirs = [...new Set([...seat.dirs, here])];
   for (const s of all) if (s.name === name && s.line !== line && s.dirs.includes(here)) {
-    s.dirs = s.dirs.filter((d) => d !== here);
-    if (s.dirs.length) s.store(); else s.drop();
+    const dirs = s.dirs.filter((d) => d !== here);
+    if (dirs.length) s.update({ dirs }); else s.drop();
   }
   seat.store();
   return seat;
@@ -313,16 +345,20 @@ function sit(code, name, o) {
 
 const FREE = [..."abcdefghijklmnopqrstuvwxyz"];
 function invitation(seat, command = settle()) {
+  if (seat.met || seat.role === "join") throw new Fail(USAGE, "the code let in one agent, and is used up. For another agent: open another line");
   const taken = [seat.name, ...Object.values(seat.progress.peers).map(([name]) => name)], as = FREE.find((name) => !taken.includes(name));
-  const run = readCode(seat.code).relay ? `npx -y -p ${PACKAGE} agent-line` : command;
+  const run = seat.role ? `npx -y -p ${PACKAGE} agent-line` : command;
   return `Give this to the other agent: in your project folder run \`${run} join ${seat.code} --as ${as}\` and follow what it prints.`;
 }
 
 /** What an agent has to know. Said once, by the command that puts it on the line. */
 function guide(seat, command) {
-  const others = Object.values(seat.progress.peers).map(([name]) => name), twins = seats().filter((s) => s.dirs.includes(process.cwd())).length > 1;
-  const as = twins || !readCode(seat.code).relay ? ` --as ${seat.name}` : "";
-  return `You are ${seat.name}${others.length ? `, on a line with ${others.join(", ")}` : ""}. Command: ${command}${as} …
+  const others = seat.met ? [seat.met.peer.name] : Object.values(seat.progress.peers).map(([name]) => name);
+  const twins = seats().filter((s) => s.dirs.includes(process.cwd())).length > 1;
+  const as = twins || !seat.role ? ` --as ${seat.name}` : "";
+  const later = seat.role ? "\nThe code works once. When the other agent is there too, status prints the line's number, for the two people to compare." : "";
+  const number = seat.met ? `\n${compare(seat.met.number)}.` : later;
+  return `You are ${seat.name}${others.length ? `, on a line with ${others.join(", ")}` : ""}. Command: ${command}${as} …${number}
   ask "text"           send and get the next message back. To answer and hear more, ask again: one call per message
   say "text"           send, when nothing should come back
   wait                 the next message (for long waits, in the background)
@@ -338,8 +374,9 @@ async function open(o, more) {
   if (more.length) throw new Fail(USAGE, "open takes no name: agent-line open");
   if (o.local && o.relay) throw new Fail(USAGE, "--local needs no relay");
   const name = checkName("--as", o.as ?? "a"), code = newCode(o.local ? LOCALLY : o.relay && relayOf(o.relay));
+  if (!o.local) checkNode();
   await reach(openWire(readCode(code)));
-  const seat = sit(code, name, o), command = settle();
+  const seat = sit(code, name, o, o.local ? undefined : "open"), command = settle();
   await print(`${invitation(seat, command)}\n\n${guide(seat, command)}`);
 }
 
@@ -351,6 +388,7 @@ async function join(o, words) {
   const code = (await readText(words)).trim().toLowerCase(), wire = openWire(readCode(code)), line = readCode(code).channel.slice(2, 8), command = settle();
   if (o.as !== undefined) checkName("--as", o.as);
   const ours = seats().filter((s) => s.line === line), old = ours.find((s) => (o.as ? s.name === o.as : s.dirs.includes(process.cwd())));
+  if (!wire.local) return joinFar(o, code, command, ours, old);
   const records = (await reach(wire)).filter(valid), peers = {};
   for (const r of records) if (r.s !== old?.id) peers[r.s] = [r.f, r.at];
   const taken = new Set([...Object.values(peers).map(([name]) => name), ...ours.map((s) => s.name), "a"]);
@@ -363,12 +401,26 @@ async function join(o, words) {
   await print(guide(seat, command));
 }
 
+/** Between two computers: the code is good for one meeting, and then it is gone. */
+async function joinFar(o, code, command, ours, old) {
+  checkNode();
+  if (ours.some((s) => s.met)) throw new Fail(USAGE, "this code has been used already, by an agent on this computer. For another line: agent-line open");
+  if (old?.role === "open") throw new Fail(USAGE, "this is the code of your own line: give it to the other agent");
+  const free = FREE.find((name) => name !== "a" && !ours.some((s) => s.name === name)), seat = sit(code, old?.name ?? o.as ?? free, o, "join");
+  try { await meetFirst(seat, Number(o.timeout ?? 110), () => {}); } catch (error) {
+    if (error.code === NO_ANSWER) await print(guide(seat, command)); // the place is kept: the next command goes on
+    else if (error.code === USAGE || !(old || seat.pending)) seat.drop();
+    throw downFail(error);
+  }
+  await print(guide(seat, command));
+}
+
 const invite = async (o) => print(invitation(seatOf(o)));
 
 async function leave(o) {
   const seat = seatOf(o);
-  seat.dirs = seat.dirs.filter((dir) => dir !== process.cwd());
-  if (seat.dirs.length) seat.store(); else seat.drop();
+  const dirs = seat.dirs.filter((dir) => dir !== process.cwd());
+  if (dirs.length) seat.update({ dirs }); else seat.drop();
 }
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(130));

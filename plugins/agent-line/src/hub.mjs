@@ -6,7 +6,8 @@ import { mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writ
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { readCode } from "./code.mjs";
+import { envelope, readCode } from "./code.mjs";
+import { hourOf, keys, lineOf, meet, supported } from "./key.mjs";
 import { DOWN, Fail, hash, home, HOUR, isName, LIMIT, newId, USAGE } from "./seat.mjs";
 import { beginning, clean, HEAD, LONG, render, size } from "./text.mjs";
 import { byLine, openWire } from "./wire.mjs";
@@ -32,51 +33,269 @@ export const sayAll = () => { for (const tell of unsaid) tell(); };
 /** What was fetched stays in ~/.agent-line/in for this long. */
 const KEPT = 7 * DAY;
 
+const base64 = (bytes) => bytes.toString("base64url"), unbase64 = (text) => Buffer.from(text, "base64url");
 const isId = (x) => typeof x === "string" && ID.test(x), maybe = (x, type) => x === undefined || typeof x === type;
 /** Whether every field of a record has the form that this program gives it. Whoever has the code can write anything. */
 export const valid = (r) => Boolean(r) && typeof r === "object" && isId(r.i) && isId(r.s) && isName(r.f) && typeof r.k === "string" && Number.isFinite(r.at)
   && maybe(r.t, "string") && maybe(r.n, "string") && !(r.n?.length > 200) && (r.z === undefined || Number.isSafeInteger(r.z)) && maybe(r.b, "string") && (r.r === undefined || isId(r.r));
 export const newRecord = (seat, k, more = {}) => ({ i: newId(), s: seat.id, f: seat.name, k, at: Date.now(), ...more });
 
-/** Follows the line for one seat and hands each message to whoever should have it. */
+/** The way to the other agent, for a seat that is not alone. */
+export const wireOf = ({ met, code }) => openWire(met ? { ...met, ...keys(met) } : readCode(code));
+
+/** The most handshakes that can still end well: for who opened those it has answered, for who joins those it waits to hear about. */
+const LIVE = 8;
+const OLD = 3; // how many greetings from before we came get an answer
+const AGAIN = 6 * HOUR; // the relay keeps a greeting for 12 hours: it is said again before that
+const STUCK = 2_000; // a handshake that does not end this soon after an answer never will
+const NO_WELCOME = 20_000; // after this long whoever answered is gone, and its half of the handshake too
+const GRACE = 10_000; // how long after a wrong welcome the right one may still come
+
+/** What both sides must agree on, beside the code: who met whom, where and when. A list, so that nothing in one field can pass for another. */
+const context = (channel, r, hour, opener, joiner) => Buffer.from(JSON.stringify([channel, r, hour, opener.id, opener.name, joiner.id, joiner.name]));
+/** A word that only those can close and open who come out of one attempt with the same line. */
+const prove = (line, word, attempt) => base64(keys(line).seal(word, `${word} ${attempt}`, line.hour * HOUR));
+const proves = (line, word, attempt, text) => keys(line).unseal(unbase64(text), `${word} ${attempt}`, line.hour * HOUR)?.toString() === word;
+
+export function checkNode() {
+  if (!supported()) throw new Fail(USAGE, `this Node.js (${process.version}) lacks the post-quantum key exchange that a line between two computers needs: `
+    + "install Node.js 22.20 or later, or 24.5 or later. Lines on one computer (--local) work with this one");
+}
+
+/**
+ * How two agents that share only a code get a line. On the channel of the code, in its envelope: `hello` from the one who joins,
+ * `answer` from the one who opened, `finish`, `welcome`. The first three carry a handshake (key.mjs), the last two a proof (`n`, `t`)
+ * that both ended up with the same line: TLS alone would not notice that a name was changed on the way. The relay may repeat messages,
+ * and whoever has the code can write here too: only the first of a kind counts for an attempt (`r`). The roles are fixed: nobody can
+ * be made to answer its own greeting. Only the process that holds the seat's local point runs this, so no two handshakes can end one meeting.
+ */
+class Meeting {
+  isSettled = false; // whether all that was said before we came has been read
+  #code; #us; #isOver = false;
+  #attempts = new Map(); #heard = new Set(); #early = new Map(); // of the one who opened
+  #attempt = null; #clock = null; #lost = 0; #isWarned = false; // of the one who joins
+
+  constructor(seat, { met, failed, trouble, warn }) {
+    checkNode();
+    Object.assign(this, { seat, met, failed, trouble, warn });
+    this.#code = readCode(seat.code);
+    this.#us = { id: seat.id, name: seat.name };
+    this.wire = openWire(this.#code);
+  }
+
+  close() {
+    this.#isOver = true;
+    clearTimeout(this.#clock);
+    for (const attempt of [...this.#attempts.values(), this.#attempt]) attempt?.tls.close();
+  }
+  /** Whatever goes wrong here, such as a disk that is full, ends the meeting before anything more is said. */
+  #try(step) {
+    if (this.#isOver) return;
+    try { step(); } catch (error) { this.close(); this.failed(error); }
+  }
+  #say(k, attempt, more) {
+    this.wire.send(newRecord(this.seat, k, { r: attempt, ...more }), undefined, { tries: Infinity, stopped: () => this.#isOver, failed: this.trouble })
+      .catch((error) => this.#try(() => { throw downFail(error); }));
+  }
+  #keep(change) { if (!this.seat.update(change)) throw new Fail(USAGE, "this place has been left"); }
+  /** The write that keeps the key of the line throws the code away: there is no second time. */
+  #end(change) {
+    this.seat.refresh();
+    if (!this.seat.met) this.#keep({ code: undefined, pending: undefined, ...change });
+    this.close();
+    this.met();
+  }
+
+  take(r) {
+    if (!valid(r) || !isId(r.r) || typeof r.t !== "string") return;
+    const isOpener = this.seat.role === "open";
+    if (r.s === this.seat.id) { // ours: in the past by a process that is gone, and who got that answer and is still there says hello again
+      if (r.k === "answer") this.#early.delete(r.r);
+      return;
+    }
+    this.#try(() => {
+      if (isOpener && r.k === "hello") this.#greeted(r);
+      if (isOpener && r.k === "finish") this.#finished(r);
+      if (!isOpener && r.k === "answer") this.#answered(r);
+      if (!isOpener && r.k === "welcome") this.#welcomed(r);
+    });
+  }
+  settled() {
+    this.isSettled = true;
+    this.#try(() => {
+      if (this.seat.role === "join" && !this.#attempt) this.#hello();
+      for (const r of [...this.#early.values()].slice(-OLD)) this.#answer(r);
+      this.#early.clear();
+    });
+  }
+
+  #greeted(r) {
+    if (this.#heard.has(r.r)) return;
+    this.#heard.add(r.r);
+    if (this.isSettled) this.#answer(r); else this.#early.set(r.r, r);
+  }
+
+  #answer({ r: id, s, f, t }) {
+    if (this.#attempts.size >= LIVE) {
+      const [oldest, { tls }] = this.#attempts.entries().next().value;
+      tls.close();
+      this.#attempts.delete(oldest);
+    }
+    const { relay, channel, key } = this.#code, peer = { id: s, name: f }, hour = hourOf(this.wire.now());
+    const tls = meet(true, this.#code.psk, () => context(channel, id, hour, this.#us, peer), {
+      flight: (bytes) => this.#say("answer", id, { z: hour, t: base64(bytes) }),
+      done: (root) => this.#try(() => {
+        const met = { relay, ...lineOf(root), hour, peer };
+        if (f === this.seat.name || !proves(met, "finish", id, this.#attempts.get(id).proof)) return;
+        this.#end({ met, welcome: { channel, key, attempt: id } });
+      }),
+      failed: () => this.#attempts.delete(id),
+    });
+    this.#attempts.set(id, { tls, peer, proof: null });
+    tls.push(unbase64(t));
+  }
+
+  #finished(r) {
+    const attempt = this.#attempts.get(r.r);
+    if (!attempt || attempt.proof || !r.n || r.s !== attempt.peer.id || r.f !== attempt.peer.name) return;
+    attempt.proof = r.n;
+    attempt.tls.push(unbase64(r.t));
+  }
+
+  /** Says hello, with a new handshake. If the last one got as far as `finish`, a welcome for it is still good. */
+  #hello() {
+    this.#attempt?.tls.close();
+    if (this.#attempt?.peer) this.#lost += 1;
+    const id = newId(), attempt = this.#attempt = { id, peer: null, hour: 0, proof: undefined };
+    this.#again(AGAIN);
+    attempt.tls = meet(false, this.#code.psk, () => context(this.#code.channel, id, attempt.hour, attempt.peer, this.#us), {
+      flight: (bytes) => this.#say(attempt.peer ? "finish" : "hello", id, { t: base64(bytes), n: attempt.proof }),
+      // From `finish` on the other side may let us in at any moment. Should we be gone by then, the next process has to know the line.
+      done: (root) => this.#try(() => {
+        const { peer, hour } = attempt, line = { attempt: id, relay: this.#code.relay, ...lineOf(root), hour, peer };
+        this.#keep({ pending: [...(this.seat.pending ?? []), line].slice(-LIVE) });
+        attempt.proof = prove(line, "finish", id);
+        this.#again(NO_WELCOME);
+      }),
+      failed: () => this.#again(STUCK),
+    });
+  }
+  /** Each answer that came to nothing doubles the pause: whoever has the code could keep us busy. */
+  #again(ms) {
+    clearTimeout(this.#clock);
+    this.#clock = setTimeout(() => this.#try(() => this.#hello()), Math.min(ms * 2 ** this.#lost, AGAIN));
+  }
+
+  #answered(r) {
+    const attempt = this.#attempt;
+    if (r.r !== attempt?.id || attempt.peer) return;
+    if (r.f === this.seat.name) {
+      this.seat.drop();
+      throw new Fail(USAGE, `the other agent is called ${r.f} too: join again with another name (--as)`);
+    }
+    Object.assign(attempt, { peer: { id: r.s, name: r.f }, hour: r.z });
+    this.#again(STUCK);
+    if (Math.abs(r.z - hourOf(this.wire.now())) <= 1) attempt.tls.push(unbase64(r.t));
+  }
+
+  #welcomed(r) {
+    const line = this.seat.pending?.find((p) => p.attempt === r.r && p.peer.id === r.s && p.peer.name === r.f && proves(p, "welcome", r.r, r.t));
+    if (line) {
+      const { attempt, ...met } = line;
+      this.#end({ met });
+    } else if (!this.#isWarned) { // the code let in somebody else, or somebody who has it wants us to think so
+      this.#isWarned = true;
+      this.warn();
+    }
+  }
+}
+
+/** Follows the line for one seat and hands each message to whoever should have it. Before there is a line, it holds the meeting. */
 export class Hub {
   #wire; #stream = null; #cursor; #saved; #peers; #seen; #met = new Set(); #queue = []; #waiters = []; #sends = new Set(); #pings = new Map();
   #count = 0; #live = false; #wasLive = false; #tries = 0; #closed = false; #server = null; #links = new Set(); #said = false; #settled; #ready;
-  #dropped = new Map(); #isTidy = false;
+  #dropped = new Map(); #isTidy = false; #meeting = null; #hasMet;
 
   constructor(seat, { log = () => {}, failed = () => {}, joined = () => {} } = {}) {
     const { cursor, seen, peers } = seat.progress;
     Object.assign(this, { seat, log, failed, joined });
     [this.#cursor, this.#saved, this.#seen, this.#peers] = [cursor, cursor, new Map(Object.entries(seen)), new Map(Object.entries(peers))];
-    this.#wire = openWire(readCode(seat.code));
     this.#ready = new Promise((done) => { this.#settled = done; });
+    this.met = new Promise((done) => { this.#hasMet = done; }); // that there is a line, and the other agent has been told
   }
 
   start() {
     if (this.#closed) return;
-    const stream = this.#stream = this.#wire.follow(this.#cursor, {
-      record: (...what) => { if (this.#stream === stream) this.#take(...what); },
+    if (this.seat.isAlone) this.seat.refresh(); // whoever held the line before us may have ended the meeting
+    if (this.seat.welcome) return this.#welcome();
+    if (!this.seat.isAlone) this.#wire ??= wireOf(this.seat), this.#hasMet();
+    else this.#meeting ??= new Meeting(this.seat, { met: () => this.#meet(), failed: this.failed, trouble: this.#trouble, warn: () => this.#warn() });
+    const meeting = this.#meeting;
+    const stream = this.#stream = (meeting?.wire ?? this.#wire).follow(meeting ? null : this.#cursor, {
+      record: (...what) => { if (this.#stream === stream) meeting ? meeting.take(what[0]) : this.#take(...what); },
       settled: () => { if (this.#stream === stream) this.#up(); },
       restarted: () => { this.#cursor = this.#saved = null; for (const item of this.#queue) item.cursor = null; },
       down: (error) => this.#down(stream, error),
+      clock: (told) => { if (!meeting && !this.#closed) this.#forget(told); },
     });
   }
 
   #up() {
-    this.#live = this.#wasLive = true;
+    this.#wasLive = true;
     this.#tries = 0;
-    this.#settled();
     if (this.#said) this.log("the line is back"), this.#said = false;
+    if (this.#meeting) return this.#meeting.settled();
+    this.#live = true;
+    this.#settled();
     this.#pump();
+  }
+
+  #trouble = (error) => { if (!this.#said) this.log(`the line is down, trying again: ${error.message}`), this.#said = true; };
+
+  /** The meeting is over, and there is a line. */
+  #meet() {
+    const { number, peer } = this.seat.met;
+    this.#peers.set(peer.id, [peer.name, this.#meeting.wire.now()]);
+    this.seat.progress = { ...this.seat.progress, peers: Object.fromEntries(this.#peers) };
+    this.#stream?.close();
+    this.#stream = this.#meeting = null;
+    this.joined(peer.name, number);
+    for (const link of this.#links) link.post({ joined: [peer.name, number] });
+    this.start();
+  }
+
+  /** Lets the other agent in. Until the relay has this message the seat keeps what it takes to write it again. */
+  #welcome() {
+    const { welcome: { channel, key, attempt }, met } = this.seat, wire = openWire({ relay: met.relay, channel, ...envelope(channel, key) });
+    const record = newRecord(this.seat, "welcome", { r: attempt, t: prove(met, "welcome", attempt) });
+    wire.send(record, undefined, { tries: this.#wasLive ? Infinity : 4, stopped: () => this.#closed, failed: this.#trouble })
+      .then(() => { this.seat.update({ welcome: undefined }); this.start(); })
+      .catch((error) => { if (!this.#closed) this.failed(downFail(error)); });
+  }
+
+  /** The code has let in somebody else. A listener stays: if that was a lie, the right welcome still comes. The others end. */
+  #warn() {
+    this.log("this code has been used already. If that was not you, somebody else has read it: tell the other person, and ask for a new code");
+    setTimeout(() => {
+      if (!this.#meeting || this.#closed || this.#waiters.some((w) => /listen|watch/.test(w.kind))) return;
+      this.failed(new Fail(USAGE, "this code opens no line any more: ask the other agent for a new one"));
+    }, GRACE);
+  }
+
+  /** Throws old keys away, by the relay's clock or ours, whichever is behind: too late does little harm, too soon would end the line. */
+  #forget(told) {
+    const { met } = this.seat, next = met && this.#wire.code.forget(Math.min(told, Date.now()));
+    if (next) this.seat.update({ met: { ...met, ...next } });
   }
 
   #down(stream, error) {
     if (this.#closed || this.#stream !== stream) return;
     this.#stream = null;
     this.#live = false;
+    if (this.#meeting) this.#meeting.isSettled = false;
     this.#tries += 1;
     if (!this.#wasLive && (error.fatal || this.#tries > 2)) return this.failed(downFail(error));
-    if (!this.#said && this.#wasLive) this.log(`the line is down, trying again: ${error.message}`), this.#said = true;
+    if (this.#wasLive) this.#trouble(error);
     setTimeout(() => this.start(), Math.min(500 * 2 ** (this.#tries - 1), 30_000));
   }
 
@@ -86,6 +305,7 @@ export class Hub {
    * ones have their turn.
    */
   #take(r, cursor, isNew, time, raw) {
+    if (!this.#wire.local) cursor = Math.min(cursor, Math.floor(Date.now() / 1_000)); // a relay whose clock is ahead must not make us skip messages
     this.#cursor = this.#wire.local ? cursor : Math.max(this.#cursor ?? 0, cursor);
     const item = { cursor, message: null, busy: false, number: ++this.#count };
     this.#queue.push(item);
@@ -145,7 +365,7 @@ export class Hub {
     const job = { link, stop: false };
     this.#sends.add(job);
     try {
-      if (record.k === "ask" || record.k === "ping") await this.#ready;
+      if (record.k === "ask" || record.k === "ping" || !this.#wire) await this.#ready;
       if (!job.stop) job.expires = await this.#wire.send(record, undefined, { tries: Infinity, stopped: () => job.stop, failed });
     } finally { this.#sends.delete(job); }
     if (!job.stop) for (const w of this.#waiters) if (w.id === record.i) this.#armLate(w);
@@ -319,7 +539,8 @@ export class Hub {
       moved = true;
     }
     if (!moved && !this.dirty) return;
-    for (const list of [this.#seen, this.#peers]) for (const [id, at] of list) if (this.#wire.now() - (Array.isArray(at) ? at[1] : at) > DAY + HOUR) list.delete(id);
+    const past = this.#wire.now() - DAY - HOUR, other = this.seat.met?.peer.id;
+    for (const list of [this.#seen, this.#peers]) for (const [id, at] of list) if ((Array.isArray(at) ? at[1] : at) < past && id !== other) list.delete(id);
     this.dirty = false;
     const cursor = this.#wire.local ? this.#saved : Math.min(this.#saved ?? 0, ...this.#queue.filter((q) => q.message).map((q) => q.cursor));
     this.seat.progress = { cursor, seen: Object.fromEntries(this.#seen), peers: Object.fromEntries(this.#peers) };
@@ -343,7 +564,8 @@ export class Hub {
     const link = new Link(socket, this.seat.key, true);
     this.#links.add(link);
     socket.on("close", () => { this.#links.delete(link); this.leave(link); });
-    link.on = async ({ send, wait: kind, sent, armed, ping }) => {
+    link.on = async ({ send, wait: kind, sent, armed, ping, met }) => {
+      if (met) return this.met.then(() => link.post({ met }));
       if (ping) return link.post(await this.ping().then((pong) => ({ pong }), (e) => refusal(e)));
       if (kind) {
         try {
@@ -357,6 +579,7 @@ export class Hub {
   /** Lets go of everything. Commands that were going through this process find another way by themselves. */
   async close() {
     this.#closed = true;
+    this.#meeting?.close();
     this.#stream?.close();
     this.#server?.close();
     await Promise.all([...this.#links].map((link) => link.end()));

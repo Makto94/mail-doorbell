@@ -5,10 +5,14 @@ import { createServer } from "node:http";
 
 export async function fakeRelay(t, { delay = 200, keepalive = 200 } = {}) {
   const relay = { posts: 0, gets: [], messages: [], files: new Map(), refuse: [], always: null, loseAnswers: 0, loseFiles: 0, stall: 0, slow: 0, double: false, silent: false, closed: false, streams: new Set() };
-  const said = (event, more = {}) => ({ id: randomBytes(6).toString("hex"), time: Math.floor(Date.now() / 1_000), event, ...more });
+  Object.assign(relay, { ahead: 0, change: (e) => e }); // how far its clock is off, and what it does with a message if it is hostile: another one, or null
+  const said = (event, more = {}) => ({ id: randomBytes(6).toString("hex"), time: Math.floor((Date.now() + relay.ahead) / 1_000), event, ...more });
   const write = (stream, e) => { if (!relay.silent) stream.response.write(`${JSON.stringify(e)}\n`); };
   relay.publish = (channel, message, attachment, time) => {
-    const e = { ...said("message", { topic: channel, message, ...(attachment ? { attachment } : {}) }), ...(time ? { time } : {}), born: Date.now() };
+    const e = relay.change({
+      ...said("message", { topic: channel, message, ...(attachment ? { attachment } : {}) }), ...(time ? { time } : {}), born: Date.now(),
+    });
+    if (!e) return said("message");
     relay.messages.push(e);
     for (const stream of relay.streams) if (stream.channel === channel) for (let n = 0; n < (relay.double ? 2 : 1); n += 1) write(stream, e);
     return e;
@@ -18,6 +22,7 @@ export async function fakeRelay(t, { delay = 200, keepalive = 200 } = {}) {
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, relay.url), [, channel, what] = url.pathname.split("/"), answer = (status, body) => { response.writeHead(status, { "content-type": "application/json" }); response.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body)); };
     if (relay.closed) return request.socket.destroy();
+    response.setHeader("date", new Date(Date.now() + relay.ahead).toUTCString());
     if (channel === "v1") return answer(200, { stats: { reset_at: 1_800_000_000 } });
     if (channel === "file" && relay.loseFiles > 0) { relay.loseFiles -= 1; return answer(503, {}); }
     if (channel === "file" && relay.stall > 0) { relay.stall -= 1; response.writeHead(200); return response.write("half"); }

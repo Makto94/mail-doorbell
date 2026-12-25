@@ -126,14 +126,16 @@ class RelayWire {
    * Resolves to when the relay forgets the body, in seconds, if there is one. `failed` hears of each try that did not work.
    */
   async send(record, body, { tries = 4, stopped = () => false, failed = () => {} } = {}) {
-    const write = () => JSON.stringify({ ...record, at: Math.round(this.now()) }), close = () => this.code.seal(write()).toString("base64url");
+    const write = () => JSON.stringify({ ...record, at: Math.round(this.now()) });
+    const close = () => this.code.seal(write(), "message", this.now()).toString("base64url");
     if (!body && (Buffer.byteLength(write()) > RECORD_UNFOLDED || close().length > MESSAGE)) { // too long for one message even when compressed: the text goes as a file
       const { t, ...rest } = record;
       [record, body] = [{ ...rest, z: Buffer.byteLength(t) }, Buffer.from(t)];
     }
-    const file = body && this.code.seal(body, record.i);
     for (let n = 1, isDated = false; ; n += 1) {
-      const dated = offset(), text = close(), sealed = file ?? Buffer.from(text), headers = { Firebase: "no", ...(file ? { Filename: "f", Message: text } : {}) };
+      // Closed again each time, the file too: what it is closed with has a date in it.
+      const dated = offset(), text = close(), file = body && this.code.seal(body, record.i, this.now()), sealed = file ?? Buffer.from(text);
+      const headers = { Firebase: "no", ...(file ? { Filename: "f", Message: text } : {}) };
       let error;
       try {
         const response = await this.#request(this.address, { method: "POST", headers, body: sealed, patience: 20_000 + sealed.length / 20 });
@@ -162,7 +164,8 @@ class RelayWire {
       let e;
       try { e = JSON.parse(line); } catch { return; }
       if (e?.event !== "message") return other(e);
-      const raw = typeof e.message === "string" ? e.message : "", plain = this.code.unseal(Buffer.from(raw, "base64url"), "message", RECORD_UNFOLDED);
+      const raw = typeof e.message === "string" ? e.message : "";
+      const plain = this.code.unseal(Buffer.from(raw, "base64url"), "message", this.now(), RECORD_UNFOLDED);
       let record = plain === null ? null : undefined;
       if (plain) try { record = known(JSON.parse(plain)); } catch { /* not a record */ }
       if (record) record.url = typeof e.attachment?.url === "string" ? e.attachment.url : "";
@@ -183,7 +186,8 @@ class RelayWire {
     return all;
   }
 
-  follow(cursor, { record, settled, down }) {
+  /** `clock` hears what time it is, each time that the relay says so. */
+  follow(cursor, { record, settled, down, clock: told = () => {} }) {
     const since = cursor ? Math.max(cursor - MARGIN, 0) : "all", clocks = new Set();
     let over = false, request = null, silence, quiet, opened = 0;
     const later = (ms, what) => { const clock = setTimeout(() => { clocks.delete(clock); if (!over) what(); }, ms); clocks.add(clock); return clock; };
@@ -194,6 +198,7 @@ class RelayWire {
     const pause = () => { if (quiet !== null) { clearTimeout(quiet); quiet = later(60, () => { quiet = null; settled(); }); } };
     const each = (r, time, raw) => record(r, time, time >= opened - 2, time * 1_000, raw);
     const feed = this.#events((r, time, raw) => { each(r, time, raw); pause(); }, (e) => {
+      if (Number.isFinite(e?.time)) told(e.time * 1_000);
       if (e?.event !== "open") return;
       opened = Number.isFinite(e.time) ? e.time : 0;
       pause();
@@ -216,7 +221,7 @@ class RelayWire {
     const response = await this.#request(record.url);
     if ([404, 410].includes(response.statusCode)) throw new WireError("the relay keeps files for a few hours only", { gone: true });
     if (response.statusCode !== 200) throw await this.#refusal(response);
-    const body = this.code.unseal(await this.#read(response, 50_000_000), record.i);
+    const body = this.code.unseal(await this.#read(response, 50_000_000), record.i, this.now());
     if (!body) throw new WireError("the file does not belong to this message", { gone: true });
     writeFileSync(target, body, { mode: 0o600 });
   }
