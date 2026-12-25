@@ -850,9 +850,9 @@ test("the keys of a line go forward hour by hour and never back", () => {
 });
 
 test("the key on the disk goes forward when both clocks say so, and a relay alone cannot make it", async (t) => {
-  const s = await scene(t, { far: true }), HOUR = 3_600_000, before = s.seat("bob").met, hour = () => Math.floor((Date.now() + 30 * HOUR) / HOUR);
+  const s = await scene(t, { far: true }), HOUR = 3_600_000, before = s.seat("bob").met, then = Date.now(), hour = () => Math.floor((Date.now() + 30 * HOUR) / HOUR);
   const recorded = Buffer.from(s.relay.messages.find((e) => e.topic === before.channel).message, "base64url");
-  const open = (line) => keys(line).unseal(recorded, "message", before.hour * HOUR);
+  const open = (line) => keys(line).unseal(recorded, "message", then);
   const talk = async (text) => {
     await s.ok("alice", ["say", text]);
     await wait(300);
@@ -951,7 +951,7 @@ test("a message with a date from before its key is not delivered twice", async (
 });
 
 test("who only writes throws old keys away too", async (t) => {
-  const s = await scene(t, { far: true }), start = s.seat("alice").met.hour;
+  const s = await scene(t, { far: true }), start = Math.floor(Date.now() / 3_600_000);
   s.relay.ahead = 30 * 3_600_000;
   s.env.alice = clockOff(30);
   writeFileSync(path.join(s.dir, "f"), "x");

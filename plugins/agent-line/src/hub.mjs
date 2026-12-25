@@ -157,8 +157,8 @@ class Meeting {
       tls.close();
       this.#attempts.delete(oldest);
     }
-    // The line starts in this hour. Not in one that the relay alone believes in: nothing could be said on it until then.
-    const { relay, channel, key } = this.#code, peer = { id: s, name: f }, hour = hourOf(Math.max(WRITTEN, Math.min(this.wire.now(), Date.now())));
+    // The line starts a day before this hour: if our clock and the relay's are ahead now, there is a key for when they are right again.
+    const { relay, channel, key } = this.#code, peer = { id: s, name: f }, hour = hourOf(Math.max(WRITTEN, Math.min(this.wire.now(), Date.now()))) - 25;
     const tls = meet(true, this.#code.psk, () => context(channel, id, hour, this.#us, peer), {
       flight: (bytes) => this.#say("answer", id, { z: hour, t: base64(bytes) }),
       done: (root) => this.#try(() => {
