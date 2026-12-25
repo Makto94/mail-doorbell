@@ -165,7 +165,7 @@ class RelayWire {
       try { e = JSON.parse(line); } catch { return; }
       if (e?.event !== "message") return other(e);
       const raw = typeof e.message === "string" ? e.message : "";
-      const plain = this.code.unseal(Buffer.from(raw, "base64url"), "message", this.now(), RECORD_UNFOLDED);
+      const plain = this.code.unseal(Buffer.from(raw, "base64url"), "message", [this.now(), Date.now(), e.time * 1_000], RECORD_UNFOLDED);
       let record = plain === null ? null : undefined;
       if (plain) try { record = known(JSON.parse(plain)); } catch { /* not a record */ }
       if (record) record.url = typeof e.attachment?.url === "string" ? e.attachment.url : "";
@@ -221,7 +221,7 @@ class RelayWire {
     const response = await this.#request(record.url);
     if ([404, 410].includes(response.statusCode)) throw new WireError("the relay keeps files for a few hours only", { gone: true });
     if (response.statusCode !== 200) throw await this.#refusal(response);
-    const body = this.code.unseal(await this.#read(response, 50_000_000), record.i, this.now());
+    const body = this.code.unseal(await this.#read(response, 50_000_000), record.i, [this.now(), Date.now(), record.at]);
     if (!body) throw new WireError("the file does not belong to this message", { gone: true });
     writeFileSync(target, body, { mode: 0o600 });
   }

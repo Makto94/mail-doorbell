@@ -31,8 +31,8 @@ const AHEAD = preload("const now = Date.now; Date.now = () => now() + 172800000;
 const aheadOnce = (file) => preload(`import { existsSync } from "node:fs"; const now = Date.now; Date.now = () => now() + (existsSync(${JSON.stringify(file.replaceAll("\\", "/"))}) ? 172800000 : 0);`);
 
 /** Two agents on a line: in two folders of one computer, or on two computers with a relay between them. */
-async function scene(t, { far = false, relay: habits, names = ["alice", "bob"], limit = [], env: more = {} } = {}) {
-  const dir = mkdtempSync(path.join(tmpdir(), "agent-line-test-")), alive = new Set(), s = { dir, env: {} };
+async function scene(t, { far = false, relay: habits, names = ["alice", "bob"], limit = [], env: more = {}, clocks = {} } = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "agent-line-test-")), alive = new Set(), s = { dir, env: { ...clocks } };
   t.after(async () => {
     for (const child of alive) child.kill("SIGKILL");
     await until(() => !alive.size);
@@ -872,6 +872,70 @@ test("the key on the disk goes forward when both clocks say so, and a relay alon
   // As if a process that had read it long ago wrote it back.
   writeFileSync(path.join(s.home("bob"), "seats", `${s.seat("bob").line}.bob`, "seat.json"), JSON.stringify({ ...s.seat("bob"), met: before }));
   await talk("still here");
+});
+
+/** What bob gets when he waits for a moment, and with which exit code. */
+const waits = async (s, who = "bob", seconds = "4") => { await wait(300); const { code, out } = await s.run(who, ["wait", "--timeout", seconds]); return [code, out]; };
+const clockOff = (hours) => preload(`const now = Date.now; Date.now = () => now() + ${hours * 3_600_000};`);
+
+test("a relay whose clock goes ahead and comes back cannot have a message delivered twice, or lost", async (t) => {
+  const s = await scene(t, { far: true });
+  await s.ok("alice", ["say", "pay once"]);
+  assert.deepEqual(await waits(s), [0, says("pay once")]);
+  const message = s.relay.messages.at(-1);
+  await s.ok("alice", ["say", "not yet read"]);
+  for (const hours of [48, 0, -48, 0]) {
+    s.relay.ahead = hours * 3_600_000;
+    assert.deepEqual(await waits(s), hours === 48 ? [0, says("not yet read")] : [3, ""], `${hours} hours`);
+  }
+  s.relay.ahead = 48 * 3_600_000;
+  await s.ok("alice", ["say", "said in the wrong hour"]);
+  s.relay.ahead = 0;
+  assert.deepEqual(await waits(s), [0, says("said in the wrong hour")]);
+  const bob = waits(s);
+  await wait(1_500);
+  s.relay.publish(message.topic, message.message, undefined, message.time);
+  assert.deepEqual(await bob, [3, ""], "played back with its own date");
+});
+
+test("a message is remembered for as long as there is a key that opens it, whatever the relay says", async (t) => {
+  const s = await scene(t, { far: true });
+  await s.ok("alice", ["say", "pay once"]);
+  assert.deepEqual(await waits(s), [0, says("pay once")]);
+  const message = s.relay.messages.at(-1), publish = () => s.relay.publish(message.topic, message.message, undefined, message.time);
+  // Two days later the answers have the right date, and the events an old one: only the first count for what is remembered, the others for the keys.
+  s.env.bob = clockOff(48);
+  s.relay.ahead = 48 * 3_600_000;
+  s.relay.eventsAhead = -48 * 3_600_000;
+  await waits(s);
+  s.relay.ahead = 0;
+  s.relay.eventsAhead = 0;
+  const bob = waits(s);
+  await wait(1_500);
+  publish();
+  assert.deepEqual(await bob, [3, ""]);
+});
+
+for (const offs of [[1, -1], [3, -3], [50, -50], [87_600, -87_600], [-490_000]]) test(`a relay whose clock is ${offs.join(" or ")} hours off while the two meet does not leave them with a silent line`, async (t) => {
+  for (const off of offs) {
+    const s = await scene(t, { far: true, relay: { ahead: off * 3_600_000 } });
+    s.relay.ahead = 0;
+    for (const [from, to] of [["alice", "bob"], ["bob", "alice"]]) {
+      await s.ok(from, ["say", "hello"]);
+      assert.deepEqual(await waits(s, to), [0, says("hello")], `${off} hours, ${from}`);
+    }
+    assert.equal((await s.run("bob", ["status"])).code, 0);
+  }
+});
+
+test("a computer whose clock is some hours off meets the other one and talks with it", async (t) => {
+  for (const [alice, bob] of [[5, 0], [-5, 0], [0, 5], [0, -5], [-5, 5]]) {
+    const s = await scene(t, { far: true, clocks: { alice: clockOff(alice), bob: clockOff(bob) } });
+    for (const [from, to] of [["alice", "bob"], ["bob", "alice"]]) {
+      await s.ok(from, ["say", "hello"]);
+      assert.deepEqual(await waits(s, to), [0, says("hello")], `${alice} and ${bob} hours`);
+    }
+  }
 });
 
 test("a code can be typed in capitals, not mistyped", async (t) => {

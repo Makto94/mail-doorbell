@@ -3,10 +3,10 @@
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 
-export async function fakeRelay(t, { delay = 200, keepalive = 200 } = {}) {
+export async function fakeRelay(t, { delay = 200, keepalive = 200, ahead = 0 } = {}) {
   const relay = { posts: 0, gets: [], messages: [], files: new Map(), refuse: [], always: null, loseAnswers: 0, loseFiles: 0, stall: 0, slow: 0, double: false, silent: false, closed: false, streams: new Set() };
-  Object.assign(relay, { ahead: 0, change: (e) => e }); // how far its clock is off, and what it does with a message if it is hostile: another one, or null
-  const said = (event, more = {}) => ({ id: randomBytes(6).toString("hex"), time: Math.floor((Date.now() + relay.ahead) / 1_000), event, ...more });
+  Object.assign(relay, { ahead, eventsAhead: 0, change: (e) => e }); // how far its clock is off, how much more in what it streams, and what it does with a message if it is hostile: another one, or null
+  const said = (event, more = {}) => ({ id: randomBytes(6).toString("hex"), time: Math.floor((Date.now() + relay.ahead + relay.eventsAhead) / 1_000), event, ...more });
   const write = (stream, e) => { if (!relay.silent) stream.response.write(`${JSON.stringify(e)}\n`); };
   relay.publish = (channel, message, attachment, time) => {
     const e = relay.change({

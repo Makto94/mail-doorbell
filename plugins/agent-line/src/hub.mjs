@@ -19,7 +19,7 @@ export const downFail = (error) => (error instanceof Fail ? error : new Fail(err
 export const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
 const TALK = new Set(["say", "ask", "file"]);
-/** Older than this, a message is somebody playing back what was said once. Ids are remembered for as long. */
+/** Older than this, a message is somebody playing back what was said once. Ids are remembered for longer. */
 const DAY = 24 * HOUR;
 /** The most that one delivery holds, as it is printed. What is more comes with the next one. */
 const MOST = 20, MOST_BYTES = 20_000 - 200; // the rest is for the lines above and below
@@ -49,6 +49,8 @@ const OLD = 3; // how many greetings from before we came get an answer
 const AGAIN = 6 * HOUR; // the relay keeps a greeting for 12 hours: it is said again before that
 const STUCK = 2_000; // a handshake that does not end this soon after an answer never will
 const NO_WELCOME = 20_000; // after this long whoever answered is gone, and its half of the handshake too
+/** About when this was written. A clock that says less is wrong, such as that of a small computer that has just been switched on. */
+const WRITTEN = Date.UTC(2026, 11, 1);
 const GRACE = 10_000; // how long after a wrong welcome the right one may still come
 
 /** What both sides must agree on, beside the code: who met whom, where and when. A list, so that nothing in one field can pass for another. */
@@ -141,7 +143,8 @@ class Meeting {
       tls.close();
       this.#attempts.delete(oldest);
     }
-    const { relay, channel, key } = this.#code, peer = { id: s, name: f }, hour = hourOf(this.wire.now());
+    // The line starts in this hour. Not in one that the relay alone believes in: nothing could be said on it until then.
+    const { relay, channel, key } = this.#code, peer = { id: s, name: f }, hour = hourOf(Math.max(WRITTEN, Math.min(this.wire.now(), Date.now())));
     const tls = meet(true, this.#code.psk, () => context(channel, id, hour, this.#us, peer), {
       flight: (bytes) => this.#say("answer", id, { z: hour, t: base64(bytes) }),
       done: (root) => this.#try(() => {
@@ -195,7 +198,7 @@ class Meeting {
     }
     Object.assign(attempt, { peer: { id: r.s, name: r.f }, hour: r.z });
     this.#again(STUCK);
-    if (Math.abs(r.z - hourOf(this.wire.now())) <= 1) attempt.tls.push(unbase64(r.t));
+    if (r.z <= hourOf(Math.max(this.wire.now(), Date.now())) + 1) attempt.tls.push(unbase64(r.t));
   }
 
   #welcomed(r) {
@@ -479,7 +482,7 @@ export class Hub {
     if (arrived && waiter.kind === "ask") Object.assign(waiter, { count, size: bytes });
     for (const item of items) {
       item.busy = false;
-      if (arrived) this.dirty = true, this.#seen.set(item.message.i, item.message.at), item.message = null;
+      if (arrived) this.dirty = true, this.#seen.set(item.message.i, Math.max(item.message.at, Date.now())), item.message = null;
     }
     if (arrived && last) this.#waiters = this.#waiters.filter((w) => w !== waiter);
     this.#keep();
@@ -539,7 +542,8 @@ export class Hub {
       moved = true;
     }
     if (!moved && !this.dirty) return;
-    const past = this.#wire.now() - DAY - HOUR, other = this.seat.met?.peer.id;
+    // Between two computers an id goes when the last key that could open its message has gone, so it does not matter what the relay plays back.
+    const { met } = this.seat, past = met ? met.hour * HOUR : Date.now() - DAY - HOUR, other = met?.peer.id;
     for (const list of [this.#seen, this.#peers]) for (const [id, at] of list) if ((Array.isArray(at) ? at[1] : at) < past && id !== other) list.delete(id);
     this.dirty = false;
     const cursor = this.#wire.local ? this.#saved : Math.min(this.#saved ?? 0, ...this.#queue.filter((q) => q.message).map((q) => q.cursor));

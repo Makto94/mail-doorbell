@@ -74,10 +74,10 @@ export const lineOf = (root) => ({
 });
 
 export const hourOf = (ms) => Math.floor(ms / HOUR);
-/** Hours, by the relay's clock, in which a message can be opened: from this many before now, to this many after. */
+/** Hours in which a message can be opened: from this many before now, to this many after. */
 const PAST = 24, AHEAD = 2;
-/** More steps than this are never taken: five years. A clock that far off is wrong, and would keep us busy for minutes. */
-const MOST_STEPS = 5 * 365 * 24;
+/** More steps than this are never taken: twelve years, about a second. A clock that is further off could keep us busy for ever. */
+const MOST_STEPS = 12 * 365 * 24;
 
 /**
  * Closes and opens the messages of a line. Its key moves on every hour, and there is no way back: whoever has the key of an hour
@@ -101,10 +101,14 @@ export function keys({ channel, key, hour }) {
       stamp.writeUInt32BE(when);
       return Buffer.concat([stamp, seal(derive(link, "message"), plain, bound(when, about))]);
     },
-    /** Null for what is not from this line, or not from about now; undefined for what is, but makes no sense. */
+    /**
+     * Null for what is not from this line, or not from about now; undefined for what is, but makes no sense. `now` can be what several
+     * clocks say: with the relay's alone, a message read while that one is wrong would be lost. What comes twice is known by its id.
+     */
     unseal(sealed, about, now, most) {
-      const when = sealed.length > 4 ? sealed.readUInt32BE(0) : 0;
-      if (when < hourOf(now) - PAST || when > hourOf(now) + AHEAD) return null; // first of all: an absurd hour would cost billions of steps
+      const when = sealed.length > 4 ? sealed.readUInt32BE(0) : 0, clocks = [now].flat();
+      // First of all: an absurd hour would cost billions of steps.
+      if (!(when >= hourOf(Math.min(...clocks)) - PAST && when <= hourOf(Math.max(...clocks)) + AHEAD)) return null;
       const link = at(when);
       return link && unseal(derive(link, "message"), sealed.subarray(4), bound(when, about), most);
     },
