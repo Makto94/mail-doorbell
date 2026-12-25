@@ -108,7 +108,7 @@ export function keys({ channel, key, hour }) {
     unseal(sealed, about, now, most) {
       const when = sealed.length > 4 ? sealed.readUInt32BE(0) : 0, clocks = [now].flat();
       // First of all: an absurd hour would cost billions of steps.
-      if (!(when >= hourOf(Math.min(...clocks)) - PAST && when <= Math.max(hourOf(Math.max(...clocks)), first) + AHEAD)) return null;
+      if (!(when >= hourOf(Math.min(...clocks)) - PAST && when <= hourOf(Math.max(...clocks)) + AHEAD)) return null;
       const link = at(when);
       return link && unseal(derive(link, "message"), sealed.subarray(4), bound(when, about), most);
     },
