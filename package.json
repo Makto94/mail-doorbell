@@ -1,0 +1,13 @@
+{
+  "name": "mail-doorbell",
+  "version": "1.0.0",
+  "description": "Wakes your Claude Code session seconds after an email arrives. No tokens, no API keys, no Google Cloud project.",
+  "type": "module",
+  "bin": { "mail-doorbell": "bin/mail-doorbell.mjs" },
+  "files": ["bin", "src", "skills", ".claude-plugin"],
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "repository": { "type": "git", "url": "git+https://github.com/Makto94/mail-doorbell.git" },
+  "keywords": ["claude-code", "gmail", "email", "webhook", "notifications", "mcp", "hooks"],
+  "license": "MIT"
+}

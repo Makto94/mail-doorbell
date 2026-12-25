@@ -1,0 +1,12 @@
+{
+  "name": "mail-doorbell",
+  "description": "Wake a Claude Code session when an email arrives",
+  "owner": { "name": "Maledetto" },
+  "plugins": [
+    {
+      "name": "mail-doorbell",
+      "source": "./",
+      "description": "Wakes your session seconds after an email arrives, without spending tokens while it waits."
+    }
+  ]
+}

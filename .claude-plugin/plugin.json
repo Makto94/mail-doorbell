@@ -1,0 +1,10 @@
+{
+  "name": "mail-doorbell",
+  "version": "1.0.0",
+  "description": "Wakes your session seconds after an email arrives, without spending tokens while it waits.",
+  "author": { "name": "Maledetto" },
+  "homepage": "https://github.com/Makto94/mail-doorbell",
+  "repository": "https://github.com/Makto94/mail-doorbell",
+  "license": "MIT",
+  "keywords": ["gmail", "email", "notifications", "webhook"]
+}
