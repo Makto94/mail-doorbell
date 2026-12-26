@@ -135,10 +135,13 @@ class RelayWire {
     await this.#read(await this.#request(`${this.code.relay}/v1/account`), 100_000);
     const now = hourOf(clock()), { first } = this.code;
     if (record.h === undefined) await dated(record.h = Math.max(now, first));
+    // If the relay is right, the other computer opens nothing older than 24 hours. One less here: the hour can turn on the way.
+    const isStale = record.h < Math.max(now - STALE, first), isShut = !isStale && record.h < hourOf(this.now()) - 23;
     const isEarly = record.h > now + EARLY, utc = (hour) => `${new Date(hour * HOUR).toISOString().slice(0, 16).replace("T", " ")} UTC`;
-    if (isEarly || record.h < Math.max(now - STALE, first)) {
+    if (isStale || isShut || isEarly) {
       const what = isTried ? "no confirmation from the relay, and not sent again" : "nothing was sent", next = isEarly
         ? "Set the clock if it is wrong; if it is right, wait until then, or both leave and open a new line" : "Ask the other agent whether it came";
+      if (isShut) throw new Fail(DOWN, `${what}: it is ${utc(Date.now() / HOUR)} by this computer's clock and ${utc(this.now() / HOUR)} by the relay's. If the relay is right, the other agent could not open this message: set the clock. If this computer is right, wait until the relay is too, or both leave and open a new line on another relay`);
       throw new Fail(DOWN, `${what}: the key of this message is for ${utc(record.h)}, and by this computer's clock or the relay's it is ${utc(now)}. ${next}`);
     }
   }

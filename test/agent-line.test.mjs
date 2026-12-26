@@ -864,8 +864,12 @@ test("the key on the disk goes forward when both clocks say so, and a relay alon
   const { met } = s.seat("bob");
   assert.equal(met.hour, hour() - 25);
   assert.ok(open(before) && open(met) === null, "what was recorded at the start stays closed");
+  await s.ok("alice", ["say", "before the relay lied"]);
   s.relay.ahead += 240 * HOUR;
-  await talk("the relay is ten days ahead");
+  await wait(300);
+  assert.match((await s.run("bob", ["wait", "--timeout", "10"])).out, /\n\| before the relay lied\n$/);
+  const { posts } = s.relay;
+  assert.deepEqual([(await s.run("alice", ["say", "the relay is ten days ahead"])).code, s.relay.posts], [5, posts]);
   assert.deepEqual(s.seat("bob").met, met);
   s.relay.ahead -= 240 * HOUR;
   await talk("and right again");
@@ -889,6 +893,9 @@ test("a relay whose clock goes ahead and comes back cannot have a message delive
     assert.deepEqual(await waits(s), hours === 48 ? [0, says("not yet read")] : [3, ""], `${hours} hours`);
   }
   s.relay.ahead = 48 * 3_600_000;
+  const { posts } = s.relay;
+  assert.deepEqual([(await s.run("alice", ["say", "a day apart"])).code, s.relay.posts], [5, posts]);
+  s.relay.ahead = 20 * 3_600_000;
   await s.ok("alice", ["say", "said in the wrong hour"]);
   s.relay.ahead = 0;
   assert.deepEqual(await waits(s), [0, says("said in the wrong hour")]);
@@ -918,7 +925,11 @@ test("a message is remembered for as long as there is a key that opens it, whate
 
 for (const offs of [[1, -1], [3, -3], [50, -50], [87_600, -87_600], [-490_000]]) test(`a relay whose clock is ${offs.join(" or ")} hours off while the two meet does not leave them with a silent line`, async (t) => {
   await Promise.all(offs.map(async (off) => {
-    const s = await scene(t, { far: true, relay: { ahead: off * 3_600_000 } });
+    const s = await scene(t, { far: true, names: [], relay: { ahead: off * 3_600_000 } });
+    await s.open("alice");
+    const there = s.run("alice", ["wait", "--timeout", "5"]);
+    await s.ok("bob", ["join", s.code, "--as", "bob"]);
+    await there;
     s.relay.ahead = 0;
     for (const [from, to] of [["alice", "bob"], ["bob", "alice"]]) {
       await s.ok(from, ["say", "hello"]);
@@ -1031,11 +1042,14 @@ test("who opened a line with a clock at 1970 can talk as soon as the clock is ri
 
 test("a relay that says a time to come does not get a message closed with a key of that time", async (t) => {
   const s = await scene(t, { far: true }), before = s.relay.messages.length;
-  s.relay.ahead = 1_000 * H;
+  s.relay.ahead = 20 * H;
   await s.ok("alice", ["say", "today"]);
   const hour = Math.max(...hoursOf(s, before)), now = Math.floor(Date.now() / H);
   assert.ok(hour <= now, `${hour - now} hours from now`);
   assert.deepEqual(await waits(s), [0, says("today")]);
+  s.relay.ahead = 1_000 * H;
+  const { posts } = s.relay;
+  assert.deepEqual([(await s.run("alice", ["say", "in a thousand hours"])).code, s.relay.posts], [5, posts]);
 });
 
 test("a computer whose clock is far behind says so, and does not send what the other one could not open", async (t) => {
@@ -1046,6 +1060,27 @@ test("a computer whose clock is far behind says so, and does not send what the o
   s.env.alice = clockOff(-50);
   const { posts } = s.relay;
   assert.deepEqual([(await s.run("alice", ["say", "too late"])).code, s.relay.posts], [5, posts]);
+});
+
+test("a computer that is a day or more behind the relay sends nothing, however old the line is", async (t) => {
+  const s = await scene(t, { far: true, relay: { ahead: -72 * H }, clocks: { alice: clockOff(-72), bob: clockOff(-72) } });
+  s.relay.ahead = 0;
+  s.env.bob = {};
+  writeFileSync(path.join(s.dir, "f"), "x");
+  const long = randomBytes(6_000).toString("hex"), { posts } = s.relay;
+  for (const [hours, ...args] of [[24, "say", "x"], [26, "say", long], [26, "file", path.join(s.dir, "f")], [26, "ask", "x", "--timeout", "2"], [50, "say", "x"]]) {
+    s.env.alice = clockOff(-hours);
+    assert.deepEqual([(await s.run("alice", args)).code, s.relay.posts], [5, posts], `${hours} hours, ${args[0]}`);
+  }
+  assert.deepEqual(await waits(s), [3, ""]);
+  s.env.alice = clockOff(-23);
+  await s.ok("alice", ["say", "just in time"]);
+  assert.deepEqual(await waits(s), [0, says("just in time")]);
+  s.env.alice = clockOff(-26);
+  s.start("alice", ["listen"], { open: true });
+  await until(() => s.relay.streams.size === 1);
+  const before = s.relay.posts;
+  assert.deepEqual([(await s.run("alice", ["say", "through listen"])).code, s.relay.posts], [5, before]);
 });
 
 test("a message that was not confirmed is not sent again with a key that is hours old", async (t) => {
